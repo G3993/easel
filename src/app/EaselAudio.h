@@ -192,12 +192,31 @@ struct DbAGC {
     float growSec      = 0.1f;
     float shrinkSec    = 60.0f;
 
+    // Microphone mode: the floor FOLLOWS the room. A mic hears room tone,
+    // fans and breath well above -60 dB, which the fixed floor turned into a
+    // constant 0.3+ baseline, and close sounds slammed to 1.0. Adaptive mode
+    // tracks the quiet level (drops fast, creeps up over ~20 s), sits the
+    // floor a margin above it and keeps a wider minimum range, so the room
+    // reads ~0 and only real sound moves things.
+    bool  adaptiveFloor = false;
+    float floorTrackDb  = -60.0f;
+    float floorMarginDb = 8.0f;
+    float micMinRangeDb = 42.0f;
+
     float norm(float lin, float dt) {
         float db = 20.0f * std::log10(std::max(lin, 1e-7f));
-        float over = db - noiseFloorDb;
+        float floorDb = noiseFloorDb;
+        float minR = minRangeDb;
+        if (adaptiveFloor) {
+            float tau = db < floorTrackDb ? 0.4f : 20.0f;
+            floorTrackDb += (db - floorTrackDb) * k1(dt, tau);
+            floorDb = std::max(noiseFloorDb, floorTrackDb + floorMarginDb);
+            minR = micMinRangeDb;
+        }
+        float over = db - floorDb;
         if (over > rangeDb) rangeDb += (over - rangeDb) * k1(dt, growSec);
-        else                rangeDb += (minRangeDb - rangeDb) * k1(dt, shrinkSec);
-        rangeDb = clampf(rangeDb, minRangeDb, maxRangeDb);
+        else                rangeDb += (minR - rangeDb) * k1(dt, shrinkSec);
+        rangeDb = clampf(rangeDb, minR, maxRangeDb);
         return clamp01(over / std::max(rangeDb, 1e-3f));
     }
 

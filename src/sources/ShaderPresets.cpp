@@ -113,6 +113,7 @@ json ShaderPresets::captureMemory(const ShaderSource& src) {
         b["smoothing"] = ab.smoothing;
         b["character"] = ab.character;
         b["rampTime"]  = ab.rampTime;
+        if (ab.signal == AudioSignal::Body) b["bodyKey"] = ab.midiCC;
         if (ab.gain != 1.0f) b["gain"] = ab.gain;
         if (ab.fall != 1.0f) b["fall"] = ab.fall;
         if (ab.curveOn) {
@@ -144,6 +145,7 @@ int ShaderPresets::applyMemory(const json& snap, ShaderSource& src) {
         ab.rampTime    = b.value("rampTime", ab.rampTime);
         ab.gain        = b.value("gain", 1.0f);
         ab.fall        = b.value("fall", 1.0f);
+        if (ab.signal == AudioSignal::Body) ab.midiCC = b.value("bodyKey", 0);
         if (b.contains("curve") && b["curve"].is_array() && b["curve"].size() == 4) {
             ab.curveOn = true;
             ab.curveP1x = b["curve"][0].get<float>(); ab.curveP1y = b["curve"][1].get<float>();

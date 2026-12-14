@@ -8,9 +8,14 @@
 #include "scene/SceneCamera.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <fstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <cctype>
 #include <sstream>
 #include <iostream>
 #include <regex>
+#include <unordered_map>
+#include <cctype>
 #include <cmath>
 #include <algorithm>
 #include <functional>
@@ -241,6 +246,9 @@ std::string ShaderSource::translateFragment(const std::string& isfBody) {
         }
     }
 
+    m_usesBodyTex = std::regex_search(body, std::regex(R"(\b(mpPoseLandmarks|mpSegMask)\b)"));
+    m_usesMpTex = std::regex_search(body, std::regex(R"(\bmp(PoseLandmarks|SegMask|Segmentation|FaceLandmarks|HandLandmarks|Depth)\b)"));
+
     // Strip any embedded #version directive (we provide our own)
     std::regex versionRe(R"(#version\s+\d+[^\n]*)");
     body = std::regex_replace(body, versionRe, "// (version stripped by Easel)");
@@ -311,6 +319,8 @@ std::string ShaderSource::translateFragment(const std::string& isfBody) {
     out << "uniform sampler2D mpFaceLandmarks;\n";
     out << "uniform sampler2D mpHandLandmarks;\n";
     out << "uniform sampler2D mpSegmentation;\n";
+    out << "uniform sampler2D mpSegMask;\n";
+    out << "uniform sampler2D mpDepth;\n";
     out << "\n";
 
     // ISF image input stubs — provide samplers + IMG_SIZE + flip uniforms
@@ -321,6 +331,7 @@ std::string ShaderSource::translateFragment(const std::string& isfBody) {
             out << "uniform sampler2D " << input.name << ";\n";
             out << "uniform vec2 IMG_SIZE_" << input.name << ";\n";
             out << "uniform bool _flip_" << input.name << ";\n";
+            out << "uniform bool _fliph_" << input.name << ";\n";
         }
     }
 
@@ -407,7 +418,8 @@ std::string ShaderSource::translateFragment(const std::string& isfBody) {
             // top-down NDI/Video sources read right-side-up inside the shader.
             const std::string& n = input.name;
             out << "vec4 _flippedTex_" << n << "(vec2 uv) { if (_flip_" << n
-                << ") uv.y = 1.0 - uv.y; return texture(" << n << ", uv); }\n";
+                << ") uv.y = 1.0 - uv.y; if (_fliph_" << n
+                << ") uv.x = 1.0 - uv.x; return texture(" << n << ", uv); }\n";
             out << "vec4 _flippedTexPixel_" << n << "(vec2 px) { return _flippedTex_"
                 << n << "(px / IMG_SIZE_" << n << "); }\n";
             out << "vec4 _flippedTexThis_" << n << "() { return _flippedTex_"
@@ -510,16 +522,213 @@ std::string ShaderSource::translateFragment(const std::string& isfBody) {
            "}\n";
     out << "\n";
 
+    // --- TEXTURE "Inside": the kit texture is sampled once per pixel before
+    // the shader's main runs, and the shader's own knobs / TIME / colour
+    // inputs are re-defined as macros that read it. The image ends up built
+    // out of the shader's own vocabulary instead of blended over the result.
+    // Self-referencing macros (#define TIME (TIME + x)) don't re-expand, so
+    // the uniforms keep their names and C++ uploads are untouched.
+    bool kitInside = false;
+    static const bool kNoInside = std::getenv("EASEL_NO_TEXTURE_INSIDE") != nullptr;   // kill switch
+    if (m_kitInject && !kNoInside) {
+        for (const auto& in : m_inputs) if (in.name == "kitTexture" && in.kit) { kitInside = true; break; }
+        if (kitInside && !std::regex_search(body, std::regex("\\bvoid\\s+main\\s*\\(\\s*(void)?\\s*\\)")))
+            kitInside = false;
+    }
+    if (kitInside) {
+        out << "uniform sampler2D _kitImg;\n"
+               "uniform vec2  _kitImgSize;\n"
+               "uniform float _kitAmt;\n"
+               "uniform int   _kitDrive, _kitFit;\n"
+               "uniform bool  _kitFlip;\n"
+               "float _kitL = 0.5, _kitW = 0.0, _kitDT = 0.0; vec3 _kitRGB = vec3(0.5);\n"
+               "void _kitSample(){\n"
+               "  _kitL = 0.5; _kitW = 0.0; _kitDT = 0.0; _kitRGB = vec3(0.5);\n"
+               "  if (_kitAmt <= 0.0001 || _kitImgSize.x < 0.5) return;\n"
+               "  vec2 p = gl_FragCoord.xy / RENDERSIZE;\n"
+               "  float a = RENDERSIZE.x / max(RENDERSIZE.y, 1.0), ia = _kitImgSize.x / max(_kitImgSize.y, 1.0);\n"
+               "  vec2 k = vec2(1.0);\n"
+               "  if (_kitFit == 0) k = (a > ia) ? vec2(1.0, ia / a) : vec2(a / ia, 1.0);\n"
+               "  else if (_kitFit == 1) k = (a > ia) ? vec2(a / ia, 1.0) : vec2(1.0, ia / a);\n"
+               "  vec2 q = 0.5 + (p - 0.5) * k;\n"
+               "  float inside = step(0.0, q.x) * step(q.x, 1.0) * step(0.0, q.y) * step(q.y, 1.0);\n"
+               "  if (_kitFlip) q.y = 1.0 - q.y;\n"
+               "  // a little softness so a knob driven by the image doesn't alias\n"
+               "  vec2 e = 1.5 / _kitImgSize;\n"
+               "  vec3 c = texture(_kitImg, clamp(q, 0.0, 1.0)).rgb * 0.4\n"
+               "         + (texture(_kitImg, clamp(q + vec2(e.x, 0.0), 0.0, 1.0)).rgb\n"
+               "         +  texture(_kitImg, clamp(q - vec2(e.x, 0.0), 0.0, 1.0)).rgb\n"
+               "         +  texture(_kitImg, clamp(q + vec2(0.0, e.y), 0.0, 1.0)).rgb\n"
+               "         +  texture(_kitImg, clamp(q - vec2(0.0, e.y), 0.0, 1.0)).rgb) * 0.15;\n"
+               "  _kitRGB = c;\n"
+               "  // near-black counts as zero, so \"dark = the shader as set\" holds exactly\n"
+               "  _kitL = smoothstep(0.07, 1.0, dot(c, vec3(0.2126, 0.7152, 0.0722)));\n"
+               "  _kitW = _kitAmt * inside;\n"
+               "  // dark = in sync with the deck, bright = runs ahead (seconds)\n"
+               "  if (_kitDrive <= 1) _kitDT = _kitL * (_kitDrive == 1 ? 6.0 : 3.0) * _kitW;\n"
+               "}\n"
+               "float _kitP(float v, int i, float lo, float hi){\n"
+               "  if (_kitW <= 0.0) return v;\n"
+               "  // Everything: dark = the knob as set, bright = pushed up to 45% of its range\n"
+               "  // further — the shader stays alive everywhere, the image is where it's 'more'\n"
+               "  if (_kitDrive == 0) { float d = _kitL * (hi - lo) * 0.45 * _kitW;\n"
+               "      return v + d <= hi ? v + d : v - d; }\n"
+               "  // one knob: dark = as set, bright = swept to the far end of its range\n"
+               "  if (_kitDrive == 3 + i) { float far = (v - lo) < (hi - v) ? hi : lo;\n"
+               "      return mix(v, far, _kitL * _kitW); }\n"
+               "  return v;\n"
+               "}\n"
+               "vec4 _kitC(vec4 c){\n"
+               "  if (_kitW <= 0.0 || (_kitDrive != 0 && _kitDrive != 2)) return c;\n"
+               "  // the image's hue at the colour's own brightness (black/grey image areas\n"
+               "  // just desaturate); Colors goes all the way, Everything follows brightness\n"
+               "  vec3 LW = vec3(0.2126, 0.7152, 0.0722);\n"
+               "  vec3 k = _kitRGB + 0.03;\n"
+               "  vec3 h = k / dot(k, LW) * dot(c.rgb, LW);\n"
+               "  return vec4(mix(c.rgb, h, _kitDrive == 2 ? _kitW : _kitW * _kitL), c.a);\n"
+               "}\n";
+        // Rewrite uses of TIME / the knobs / colour inputs INSIDE function
+        // bodies only. Global initializers (float SEA_TIME = TIME * speed;)
+        // stay untouched — Apple's GLSL compiler segfaults on a function call
+        // that reads a written global from a global initializer.
+        std::unordered_map<std::string, std::string> repl;
+        repl["TIME"] = "(TIME + _kitDT)";
+        auto targets = kitDriveParams();
+        for (size_t i = 0; i < targets.size(); i++) {
+            const auto& in = m_inputs[targets[i]];
+            repl[in.name] = "_kitP(" + in.name + ", " + std::to_string(i) + ", " +
+                std::to_string(std::min(in.minVal, in.maxVal)) + ", " +
+                std::to_string(std::max(in.minVal, in.maxVal)) + ")";
+        }
+        for (const auto& in : m_inputs)
+            if (in.type == "color") repl[in.name] = "_kitC(" + in.name + ")";
+        std::string nb; nb.reserve(body.size() + body.size() / 4);
+        int depth = 0; size_t n = body.size();
+        static const std::unordered_set<std::string> kTypes = {
+            "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4",
+            "mat2", "mat3", "mat4", "in", "out", "inout", "const", "highp", "mediump", "lowp"};
+        std::unordered_set<std::string> shadow; std::string prevWord;
+        for (size_t k = 0; k < n;) {
+            char c = body[k];
+            if (c == '/' && k + 1 < n && body[k + 1] == '/') {            // line comment
+                size_t e = body.find('\n', k); if (e == std::string::npos) e = n;
+                nb.append(body, k, e - k); k = e; continue;
+            }
+            if (c == '/' && k + 1 < n && body[k + 1] == '*') {            // block comment
+                size_t e = body.find("*/", k + 2); e = (e == std::string::npos) ? n : e + 2;
+                nb.append(body, k, e - k); k = e; continue;
+            }
+            if (c == '#') {                                               // preprocessor line (with continuations)
+                size_t e = k;
+                while (e < n) { size_t nl = body.find('\n', e); if (nl == std::string::npos) { e = n; break; }
+                                e = nl + 1; if (nl > 0 && body[nl - 1] == '\\') continue; break; }
+                nb.append(body, k, e - k); k = e; continue;
+            }
+            if (c == '{') depth++;
+            else if (c == '}') { depth = std::max(0, depth - 1); if (depth == 0) shadow.clear(); }
+            if (std::isalpha((unsigned char)c) || c == '_') {
+                size_t e = k + 1;
+                while (e < n && (std::isalnum((unsigned char)body[e]) || body[e] == '_')) e++;
+                std::string id = body.substr(k, e - k);
+                auto it = repl.find(id);
+                if (it != repl.end()) {
+                    size_t pb = nb.find_last_not_of(" \t\r\n");
+                    bool member = pb != std::string::npos && nb[pb] == '.';
+                    size_t nx = body.find_first_not_of(" \t\r\n", e);
+                    bool call = nx != std::string::npos && body[nx] == '(';
+                    // a local / parameter reusing a knob's name shadows it until the function ends
+                    if (!member && !call && prevWord.size() && kTypes.count(prevWord)) shadow.insert(id);
+                    if (depth > 0 && !member && !call && !shadow.count(id)) nb += it->second; else nb += id;
+                } else nb += id;
+                prevWord = id;
+                k = e; continue;
+            }
+            if (!std::isspace((unsigned char)c) && c != ',') prevWord.clear();
+            nb += c; k++;
+        }
+        body = std::move(nb);
+        body = std::regex_replace(body, std::regex("\\bvoid\\s+main\\s*\\(\\s*(void)?\\s*\\)"), "void isf_kitMain()");
+    }
+    const char* userMain = kitInside ? "_kitSample(); isf_kitMain();" : "isf_sceneMain();";
+
     if (depthRole) {
         // Wrap main so the depth the shader wrote lands in the side output.
-        body = std::regex_replace(body, std::regex("\\bvoid\\s+main\\s*\\(\\s*(void)?\\s*\\)"), "void isf_sceneMain()");
+        if (!kitInside)
+            body = std::regex_replace(body, std::regex("\\bvoid\\s+main\\s*\\(\\s*(void)?\\s*\\)"), "void isf_sceneMain()");
         out << body << "\n";
-        out << "void main(){ isf_sceneMain(); isf_FragAux = vec4(0.0, 0.0, sceneDepth, 1.0); }\n";
+        out << "void main(){ " << userMain << " isf_FragAux = vec4(0.0, 0.0, sceneDepth, 1.0); }\n";
+    } else if (kitInside) {
+        out << body << "\n";
+        out << "void main(){ " << userMain << " }\n";
     } else {
         out << body << "\n";
     }
 
-    return out.str();
+    return dedupeInputUniforms(out.str());
+}
+
+// A shader input named like one of Easel's always-declared built-ins (e.g.
+// an "audioDensity" knob vs the Audio Feature Bus uniform) was declared
+// twice and failed to compile. Keep the input's own declaration; drop the
+// name from the built-in lists. Inputs upload after the bus, so the knob wins.
+std::string ShaderSource::dedupeInputUniforms(const std::string& src) const {
+    std::vector<std::string> lines;
+    {
+        std::istringstream is(src);
+        std::string l;
+        while (std::getline(is, l)) lines.push_back(l);
+    }
+    // only the preamble (everything before the shader body) holds declarations we generated
+    auto tokenIn = [](const std::string& line, const std::string& name) {
+        size_t p = 0;
+        while ((p = line.find(name, p)) != std::string::npos) {
+            bool l = p == 0 || !(std::isalnum((unsigned char)line[p - 1]) || line[p - 1] == '_');
+            size_t e = p + name.size();
+            bool r = e >= line.size() || !(std::isalnum((unsigned char)line[e]) || line[e] == '_');
+            if (l && r) return true;
+            p = e;
+        }
+        return false;
+    };
+    bool changed = false;
+    for (const auto& in : m_inputs) {
+        const std::string& n = in.name;
+        if (n.empty()) continue;
+        std::vector<size_t> hits;
+        for (size_t i = 0; i < lines.size(); i++) {
+            const std::string& l = lines[i];
+            if (l.rfind("uniform ", 0) != 0 || l.find('(') != std::string::npos) continue;
+            if (tokenIn(l, n)) hits.push_back(i);
+        }
+        if (hits.size() < 2) continue;
+        // the input's own line = first single-name declaration
+        size_t keep = hits.front();
+        for (size_t h : hits) if (lines[h].find(',') == std::string::npos) { keep = h; break; }
+        for (size_t h : hits) {
+            if (h == keep) continue;
+            std::string& l = lines[h];
+            if (l.find(',') == std::string::npos) { l = "// (input " + n + " declared above)"; changed = true; continue; }
+            // remove "n" from a comma list: "uniform float a, n, b;"
+            size_t sp = l.find(' ', 8);                 // after the type
+            std::string head = l.substr(0, sp + 1), list = l.substr(sp + 1);
+            size_t semi = list.find(';');
+            std::string tail = semi == std::string::npos ? "" : list.substr(semi);
+            list = list.substr(0, semi);
+            std::stringstream ls(list); std::string item, rebuilt;
+            while (std::getline(ls, item, ',')) {
+                size_t a = item.find_first_not_of(' '), b = item.find_last_not_of(' ');
+                std::string t = a == std::string::npos ? "" : item.substr(a, b - a + 1);
+                if (t.empty() || t == n) continue;
+                rebuilt += (rebuilt.empty() ? "" : ", ") + t;
+            }
+            l = rebuilt.empty() ? "// (input " + n + " declared above)" : head + rebuilt + tail;
+            changed = true;
+        }
+    }
+    if (!changed) return src;
+    std::string out;
+    for (auto& l : lines) { out += l; out += '\n'; }
+    return out;
 }
 
 std::string ShaderSource::firstImageInput() const {
@@ -861,6 +1070,7 @@ bool ShaderSource::loadFromCode(const std::string& isfSource) {
         // Still try to compile - might be plain GLSL
     }
 
+    m_kitInject = true;
     std::string fragSrc = translateFragment(isfSource);
     std::string vertSrc;
 
@@ -870,7 +1080,17 @@ bool ShaderSource::loadFromCode(const std::string& isfSource) {
         vertSrc = generateDefaultVertex();
     }
 
-    if (!m_shader.loadFromSource(vertSrc, fragSrc)) {
+    m_kitInject = true;
+    bool ok = m_shader.loadFromSource(vertSrc, fragSrc);
+    if (!ok && fragSrc.find("isf_kitMain") != std::string::npos) {
+        // The Texture-Inside macros clashed with something in this shader
+        // (a local shadowing a knob name, a .field named like one…): build it
+        // plain. Inside mode then just leaves the shader untouched.
+        m_kitInject = false;
+        fragSrc = translateFragment(isfSource);
+        ok = m_shader.loadFromSource(vertSrc, fragSrc);
+    }
+    if (!ok) {
         m_lastError = m_shader.lastError();
         std::cerr << "Failed to compile ISF shader" << std::endl;
         {
@@ -912,7 +1132,10 @@ bool ShaderSource::reload(const std::string& isfSource) {
     m_rawFragment = isfSource;
     parseISF(isfSource);
 
+    bool kitWas = m_kitInject;
+    m_kitInject = true;
     std::string fragSrc = translateFragment(isfSource);
+    m_kitInject = kitWas;
     std::string vertSrc;
     if (!m_rawVertex.empty()) {
         vertSrc = translateVertex(m_rawVertex);
@@ -920,7 +1143,16 @@ bool ShaderSource::reload(const std::string& isfSource) {
         vertSrc = generateDefaultVertex();
     }
 
-    if (!newShader.loadFromSource(vertSrc, fragSrc)) {
+    bool oldKitInject = m_kitInject;
+    m_kitInject = true;
+    bool ok = newShader.loadFromSource(vertSrc, fragSrc);
+    if (!ok && fragSrc.find("isf_kitMain") != std::string::npos) {
+        m_kitInject = false;
+        fragSrc = translateFragment(isfSource);
+        ok = newShader.loadFromSource(vertSrc, fragSrc);
+    }
+    if (!ok) {
+        m_kitInject = oldKitInject;
         // Restore old state. m_passBuffers must roll back too — the next
         // successful reload compares against it to decide whether the pass
         // FBOs need rebuilding, and the failed candidate's layout would
@@ -1168,11 +1400,33 @@ void ShaderSource::appendMotionKitInputs() {
         mix.minVal = 0.0f; mix.maxVal = 1.0f; mix.defaultFloat = 0.0f; mix.value = 0.0f; mix.noAudio = true;
         m_inputs.push_back(std::move(mix));
         ISFInput mode;
-        mode.name = "kitTexMode"; mode.label = "Texture Blend"; mode.type = "long"; mode.group = "Texture";
-        mode.longValues = {0, 1, 2, 3, 4, 5};
-        mode.longLabels = {"Mix", "Multiply", "Screen", "Overlay", "Fill Dark", "Shader Mask"};
-        mode.minVal = 0.0f; mode.maxVal = 5.0f; mode.defaultFloat = 0.0f; mode.value = 0.0f; mode.noAudio = true;
+        mode.name = "kitTexMode"; mode.label = "Texture Mode"; mode.type = "long"; mode.group = "Texture";
+        // 10 = INSIDE (default): the texture is compiled into the shader and
+        // drives its own params / clock / colours per pixel (see Texture Drives).
+        // 0-5 sit ON TOP of the finished frame; 6-9 reshape it in the post pass
+        // (Wrap / Refract / Recolor lay the texture on the shader's relief,
+        // Bend pushes the frame along the texture's edges).
+        mode.longValues = {10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        mode.longLabels = {"Inside", "Mix", "Multiply", "Screen", "Overlay", "Fill Dark", "Shader Mask",
+                           "Wrap", "Refract", "Recolor", "Bend"};
+        mode.minVal = 0.0f; mode.maxVal = 10.0f; mode.defaultFloat = 10.0f; mode.value = 10.0f; mode.noAudio = true;
         m_inputs.push_back(std::move(mode));
+        // What the texture drives in Inside mode: everything at once, the
+        // clock (time runs ahead in bright areas), the shader's colour inputs,
+        // or one of its own knobs (bright = top of the range, dark = bottom).
+        ISFInput drive;
+        drive.name = "kitTexDrive"; drive.label = "Texture Drives"; drive.type = "long"; drive.group = "Texture";
+        drive.longValues = {0, 1, 2};
+        drive.longLabels = {"Everything", "Time", "Colors"};
+        auto targets = kitDriveParams();
+        for (size_t i = 0; i < targets.size(); i++) {
+            const auto& in = m_inputs[targets[i]];
+            drive.longValues.push_back(3 + (int)i);
+            drive.longLabels.push_back(in.label.empty() ? in.name : in.label);
+        }
+        drive.minVal = 0.0f; drive.maxVal = (float)(drive.longValues.size() - 1);
+        drive.defaultFloat = 0.0f; drive.value = 0.0f; drive.noAudio = true;
+        m_inputs.push_back(std::move(drive));
         ISFInput fit;
         fit.name = "kitTexFit"; fit.label = "Texture Fit"; fit.type = "long"; fit.group = "Texture";
         fit.longValues = {0, 1, 2};
@@ -1180,6 +1434,22 @@ void ShaderSource::appendMotionKitInputs() {
         fit.minVal = 0.0f; fit.maxVal = 2.0f; fit.defaultFloat = 0.0f; fit.value = 0.0f; fit.noAudio = true;
         m_inputs.push_back(std::move(fit));
     }
+}
+
+// The shader's own float knobs (kit knobs excluded), in declaration order —
+// the Texture Drives list and the injected macros both index this.
+std::vector<size_t> ShaderSource::kitDriveParams() const {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < m_inputs.size(); i++) {
+        const auto& in = m_inputs[i];
+        if (in.type != "float" || in.kit) continue;
+        const std::string& n = in.name;
+        if (n.rfind("motion", 0) == 0 || n.rfind("kitTex", 0) == 0 ||
+            n == "colorHue" || n == "colorSat" || n == "colorBright" || n == "colorContrast") continue;
+        if (!(in.maxVal > in.minVal)) continue;
+        out.push_back(i);
+    }
+    return out;
 }
 
 float ShaderSource::kitValue(const char* name, float fallback) const {
@@ -1210,7 +1480,7 @@ void ShaderSource::renderMotionPass() {
                   std::fabs(contr - 1.0f) > 1e-4f;
     float texMix = kitValue("kitTexMix", 0.0f);
     GLuint texId = 0; int texW = 0, texH = 0; bool texFlip = false;
-    if (texMix > 1e-4f) {
+    if (texMix > 1e-4f && (int)std::lround(kitValue("kitTexMode", 10.0f)) != 10) {
         auto it = m_imageBindings.find("kitTexture");
         if (it != m_imageBindings.end() && it->second.textureId != 0) {
             texId = it->second.textureId; texW = it->second.width; texH = it->second.height;
@@ -1248,6 +1518,21 @@ void ShaderSource::renderMotionPass() {
             "    return toRGB * yiq;\n"
             "}\n"
             "vec2 mirrorUV(vec2 p) { return 1.0 - abs(fract(p * 0.5) * 2.0 - 1.0); }\n"
+            "const vec3 LW = vec3(0.2126, 0.7152, 0.0722);\n"
+            "uniform vec2 uTexel;\n"
+            "float L(vec2 p) { return dot(texture(uTex, mirrorUV(p)).rgb, LW); }\n"
+            "float IL(vec2 q) { return dot(texture(uImg, clamp(q, 0.0, 1.0)).rgb, LW); }\n"
+            "// texture coords for this pixel under Fill / Fit / Stretch\n"
+            "vec2 imgUV(vec2 p, out float inside) {\n"
+            "    float iAsp = uImgSize.x / max(uImgSize.y, 1.0);\n"
+            "    vec2 k = vec2(1.0);\n"
+            "    if (uImgFit < 0.5) k = (uAspect > iAsp) ? vec2(1.0, iAsp / uAspect) : vec2(uAspect / iAsp, 1.0);\n"
+            "    else if (uImgFit < 1.5) k = (uAspect > iAsp) ? vec2(uAspect / iAsp, 1.0) : vec2(1.0, iAsp / uAspect);\n"
+            "    vec2 q = 0.5 + (p - 0.5) * k;\n"
+            "    inside = step(0.0, q.x) * step(q.x, 1.0) * step(0.0, q.y) * step(q.y, 1.0);\n"
+            "    if (uImgFlip > 0.5) q.y = 1.0 - q.y;\n"
+            "    return q;\n"
+            "}\n"
             "void main() {\n"
             "    float t = uTime;\n"
             "    vec2 uv = vUV - 0.5; uv.x *= uAspect;\n"
@@ -1261,35 +1546,77 @@ void ShaderSource::renderMotionPass() {
             "    // drift: bounded lissajous pan, never runs away\n"
             "    uv += uDrift * 0.25 * vec2(sin(t * 0.23), cos(t * 0.19));\n"
             "    uv.x /= uAspect; uv += 0.5;\n"
+            "    bool img = uImgMix > 0.0001 && uImgSize.x > 0.5;\n"
+            "    int m = int(uImgMode + 0.5);\n"
+            "    float inside = 0.0;\n"
+            "    vec2 iuv = img ? imgUV(vUV, inside) : vec2(0.0);\n"
+            "    float fy = uImgFlip > 0.5 ? -1.0 : 1.0;\n"
+            "    // BEND: the texture's edges push the shader around (its luma\n"
+            "    // gradient is a flow field), so the shader takes the texture's shape.\n"
+            "    if (img && m == 9) {\n"
+            "        vec2 e = 6.0 / uImgSize;\n"
+            "        vec2 g = vec2(IL(iuv + vec2(e.x, 0.0)) - IL(iuv - vec2(e.x, 0.0)),\n"
+            "                      IL(iuv + vec2(0.0, e.y)) - IL(iuv - vec2(0.0, e.y)));\n"
+            "        g.y *= fy;\n"
+            "        float base = IL(iuv) - 0.5;\n"
+            "        uv += (g * 0.55 + vec2(base, -base) * 0.12) * uImgMix * inside;\n"
+            "    }\n"
             "    vec4 c = texture(uTex, mirrorUV(uv));\n"
             "    vec3 rgb = c.rgb;\n"
             "    if (uHue > 0.0001) rgb = hueRotate(rgb, uHue);\n"
-            "    float l = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    float l = dot(rgb, LW);\n"
             "    rgb = mix(vec3(l), rgb, uSat);\n"
             "    rgb = (rgb - 0.5 * c.a) * uContrast + 0.5 * c.a;\n"
             "    rgb *= uBright;\n"
             "    float outA = c.a;\n"
-            "    if (uImgMix > 0.0001 && uImgSize.x > 0.5) {\n"
-            "        float iAsp = uImgSize.x / max(uImgSize.y, 1.0);\n"
-            "        vec2 k = vec2(1.0);\n"
-            "        if (uImgFit < 0.5) k = (uAspect > iAsp) ? vec2(1.0, iAsp / uAspect) : vec2(uAspect / iAsp, 1.0);\n"
-            "        else if (uImgFit < 1.5) k = (uAspect > iAsp) ? vec2(uAspect / iAsp, 1.0) : vec2(1.0, iAsp / uAspect);\n"
-            "        vec2 iuv = 0.5 + (vUV - 0.5) * k;\n"
-            "        float inside = step(0.0, iuv.x) * step(iuv.x, 1.0) * step(0.0, iuv.y) * step(iuv.y, 1.0);\n"
-            "        if (uImgFlip > 0.5) iuv.y = 1.0 - iuv.y;\n"
-            "        vec3 t = texture(uImg, clamp(iuv, 0.0, 1.0)).rgb;\n"
+            "    if (img && m != 9) {\n"
             "        vec3 s = max(rgb, 0.0);\n"
-            "        float ls = dot(s, vec3(0.2126, 0.7152, 0.0722));\n"
-            "        vec3 b = t;\n"
-            "        int m = int(uImgMode + 0.5);\n"
+            "        float ls = dot(s, LW);\n"
             "        float w = uImgMix * inside;\n"
-            "        if (m == 1) b = s * t;\n"
-            "        else if (m == 2) b = 1.0 - (1.0 - s) * (1.0 - t);\n"
-            "        else if (m == 3) b = mix(2.0 * s * t, 1.0 - 2.0 * (1.0 - s) * (1.0 - t), step(0.5, s));\n"
-            "        else if (m == 4) { w *= 1.0 - smoothstep(0.04, 0.35, ls); }\n"
-            "        else if (m == 5) b = t * clamp(ls * 1.4, 0.0, 1.0);\n"
-            "        rgb = mix(s, b, w);\n"
-            "        if (m == 0 || m == 4) outA = max(outA, w);\n"
+            "        vec3 b;\n"
+            "        if (m <= 5) {\n"
+            "            vec3 tx = texture(uImg, clamp(iuv, 0.0, 1.0)).rgb;\n"
+            "            b = tx;\n"
+            "            if (m == 1) b = s * tx;\n"
+            "            else if (m == 2) b = 1.0 - (1.0 - s) * (1.0 - tx);\n"
+            "            else if (m == 3) b = mix(2.0 * s * tx, 1.0 - 2.0 * (1.0 - s) * (1.0 - tx), step(0.5, s));\n"
+            "            else if (m == 4) { w *= 1.0 - smoothstep(0.04, 0.35, ls); }\n"
+            "            else if (m == 5) b = tx * clamp(ls * 1.4, 0.0, 1.0);\n"
+            "            rgb = mix(s, b, w);\n"
+            "            if (m == 0 || m == 4) outA = max(outA, w);\n"
+            "        } else {\n"
+            "            // the shader as a height field: its luma gradient is the\n"
+            "            // surface normal the texture is laid on / seen through\n"
+            "            // two scales averaged: smooth over grainy shaders, still crisp on edges\n"
+            "            vec2 p1 = uTexel * 6.0, p2 = uTexel * 14.0;\n"
+            "            vec2 g = 0.5 * vec2(L(uv + vec2(p1.x, 0.0)) - L(uv - vec2(p1.x, 0.0)) + L(uv + vec2(p2.x, 0.0)) - L(uv - vec2(p2.x, 0.0)),\n"
+            "                                L(uv + vec2(0.0, p1.y)) - L(uv - vec2(0.0, p1.y)) + L(uv + vec2(0.0, p2.y)) - L(uv - vec2(0.0, p2.y)));\n"
+            "            g.y *= fy;\n"
+            "            if (m == 6) {\n"
+            "                // WRAP: texture bends over the forms and takes their light\n"
+            "                vec3 tx = texture(uImg, clamp(iuv - g * 0.45 * uImgMix, 0.0, 1.0)).rgb;\n"
+            "                float shade = smoothstep(0.0, 0.5, ls);\n"
+            "                vec3 hi = vec3(pow(clamp(ls, 0.0, 1.0), 6.0)) * 0.6;\n"
+            "                b = tx * 1.3 * shade + hi;\n"
+            "            } else if (m == 7) {\n"
+            "                // REFRACT: the texture seen through the shader as glass\n"
+            "                vec2 q = iuv - g * 1.6 * uImgMix;\n"
+            "                vec3 tx = vec3(texture(uImg, clamp(q + g * 0.06, 0.0, 1.0)).r,\n"
+            "                               texture(uImg, clamp(q, 0.0, 1.0)).g,\n"
+            "                               texture(uImg, clamp(q - g * 0.06, 0.0, 1.0)).b);\n"
+            "                b = tx + s * s * 0.35;\n"
+            "                outA = max(outA, w);\n"
+            "            } else {\n"
+            "                // RECOLOR: shader keeps its shapes, the texture's colours\n"
+            "                // paint them (brightness picks a spot across the texture)\n"
+            "                float k = clamp(ls, 0.0, 1.0);\n"
+            "                vec2 q = vec2(mix(0.03, 0.97, k), mix(0.97, 0.03, k));\n"
+            "                q += (iuv - 0.5) * 0.12;\n"
+            "                vec3 pal = texture(uImg, clamp(q, 0.0, 1.0)).rgb;\n"
+            "                b = pal * 1.2 * smoothstep(0.0, 0.5, ls);\n"
+            "            }\n"
+            "            rgb = mix(s, b, w);\n"
+            "        }\n"
             "    }\n"
             "    fragColor = vec4(max(rgb, 0.0), outA);\n"
             "}\n";
@@ -1330,12 +1657,17 @@ void ShaderSource::renderMotionPass() {
     sProg->setFloat("uImgFit", kitValue("kitTexFit", 0.0f));
     sProg->setFloat("uImgFlip", texFlip ? 1.0f : 0.0f);
     sProg->setVec2("uImgSize", glm::vec2((float)texW, (float)texH));
+    sProg->setVec2("uTexel", glm::vec2(1.0f / std::max(1, m_width), 1.0f / std::max(1, m_height)));
     m_quad.draw();
     glActiveTexture(GL_TEXTURE0);
     Framebuffer::unbind();
     glViewport(0, 0, m_width, m_height);
     m_motionActive = true;
 }
+
+GLuint ShaderSource::s_mpPoseTex = 0;
+GLuint ShaderSource::s_mpSegTex = 0;
+GLuint ShaderSource::s_mpZeroTex = 0;
 
 void ShaderSource::uploadUniforms(int passIndex, int passWidth, int passHeight) {
     if (passWidth <= 0) passWidth = m_width;
@@ -1523,6 +1855,7 @@ void ShaderSource::uploadUniforms(int passIndex, int passWidth, int passHeight) 
                 m_shader.setVec2("IMG_SIZE_" + input.name,
                     glm::vec2((float)it->second.width, (float)it->second.height));
                 m_shader.setBool("_flip_" + input.name, it->second.flippedV);
+                m_shader.setBool("_fliph_" + input.name, it->second.flippedH);
             } else {
                 int imgUnit = 8;
                 for (const auto& inp : m_inputs) {
@@ -1534,8 +1867,58 @@ void ShaderSource::uploadUniforms(int passIndex, int passWidth, int passHeight) 
                 m_shader.setInt(input.name, imgUnit);
                 m_shader.setVec2("IMG_SIZE_" + input.name, glm::vec2(0.0f, 0.0f));
                 m_shader.setBool("_flip_" + input.name, false);
+                m_shader.setBool("_fliph_" + input.name, false);
             }
         }
+    }
+
+    // Body-tracking textures (units 12-14: zero / pose / silhouette), only
+    // for shaders that read them, so nothing else loses a texture unit.
+    if (m_usesMpTex) {
+        if (!s_mpZeroTex) {
+            glGenTextures(1, &s_mpZeroTex);
+            glBindTexture(GL_TEXTURE_2D, s_mpZeroTex);
+            const unsigned char z[4] = {0, 0, 0, 0};
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, z);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+        glActiveTexture(GL_TEXTURE12);
+        glBindTexture(GL_TEXTURE_2D, s_mpZeroTex);
+        glActiveTexture(GL_TEXTURE13);
+        glBindTexture(GL_TEXTURE_2D, s_mpPoseTex ? s_mpPoseTex : s_mpZeroTex);
+        glActiveTexture(GL_TEXTURE14);
+        glBindTexture(GL_TEXTURE_2D, s_mpSegTex ? s_mpSegTex : s_mpZeroTex);
+        m_shader.setInt("mpFaceLandmarks", 12);
+        m_shader.setInt("mpHandLandmarks", 12);
+        m_shader.setInt("mpDepth", 12);
+        m_shader.setInt("mpPoseLandmarks", 13);
+        m_shader.setInt("mpSegMask", 14);
+        m_shader.setInt("mpSegmentation", 14);
+        glActiveTexture(GL_TEXTURE0);
+    }
+
+    // TEXTURE Inside: kit texture on unit 15 (clear of audio 2, font 3,
+    // pass buffers 4+, image inputs 8+).
+    {
+        GLuint kt = 0; int kw = 0, kh = 0; bool kflip = false;
+        float amt = kitValue("kitTexMix", 0.0f);
+        if (amt > 1e-4f && (int)std::lround(kitValue("kitTexMode", 10.0f)) == 10) {
+            auto it = m_imageBindings.find("kitTexture");
+            if (it != m_imageBindings.end() && it->second.textureId != 0) {
+                kt = it->second.textureId; kw = it->second.width; kh = it->second.height;
+                kflip = it->second.flippedV;
+            }
+        }
+        glActiveTexture(GL_TEXTURE15);
+        glBindTexture(GL_TEXTURE_2D, kt);
+        m_shader.setInt("_kitImg", 15);
+        m_shader.setVec2("_kitImgSize", glm::vec2((float)(kt ? kw : 0), (float)(kt ? kh : 0)));
+        m_shader.setFloat("_kitAmt", kt ? amt : 0.0f);
+        m_shader.setInt("_kitDrive", (int)std::lround(kitValue("kitTexDrive", 0.0f)));
+        m_shader.setInt("_kitFit", (int)std::lround(kitValue("kitTexFit", 0.0f)));
+        m_shader.setBool("_kitFlip", kflip);
+        glActiveTexture(GL_TEXTURE0);
     }
 
     // Update previous mouse position (only on pass 0 to avoid multi-update)
@@ -1665,6 +2048,10 @@ void ShaderSource::applyAudioBindings(float level, float bass, float mid, float 
             case AudioSignal::Drop:     raw = drop;     break;
             case AudioSignal::Silence:  raw = silence;  break;
             case AudioSignal::Momentum: raw = momentum; break;
+            case AudioSignal::Body:
+                if (g_bodyLive && binding.midiCC >= 0 && binding.midiCC < kBodySignalCount) raw = g_bodySignals[binding.midiCC];
+                else haveRaw = false;
+                break;
             case AudioSignal::MidiCC: {
                 if (midi && binding.midiCC >= 0) {
                     float v = midi->getCCValue(binding.midiChannel, binding.midiCC);

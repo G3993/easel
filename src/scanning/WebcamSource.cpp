@@ -75,13 +75,16 @@ void WebcamSource::suspend() {
 }
 
 void WebcamSource::captureLoop() {
+    int fails = 0; bool first = true;
     while (m_running) {
         cv::Mat frame;
         // read() blocks at camera rate — that's the pacing of this loop.
         if (!m_capture.read(frame) || frame.empty()) {
+            if (++fails == 3 && first) std::cerr << "WebcamSource: camera " << m_cameraIndex << " opened but sends no frames" << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
+        if (first) { first = false; std::cout << "WebcamSource: camera " << m_cameraIndex << " streaming " << frame.cols << "x" << frame.rows << std::endl; }
         {
             std::lock_guard<std::mutex> lock(m_frameMutex);
             m_latestBGR = std::move(frame);

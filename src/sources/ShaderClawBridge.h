@@ -21,6 +21,7 @@ public:
         std::string type;
         std::vector<std::string> categories;
         std::string group;   // pack from packs.json ("studio", "frontier", ...), empty = none
+        int id = 0;          // manifest id: higher = added more recently (0 = none)
     };
 
     ShaderClawBridge() = default;

@@ -27,7 +27,42 @@ enum class AudioSignal {
     Drop,      // structural impact impulse — fires when a drop lands
     Silence,   // rises when the track goes quiet (pauses / breakdowns)
     Momentum,  // energy rising(>0.5) vs falling(<0.5), remapped to 0..1
+    // Body tracking (camera + Apple Vision). APPENDED. Which body signal is
+    // held in `midiCC` (an index into kBodySignals) so every existing
+    // save/load path carries it without a new field.
+    Body,
 };
+
+// ── Body-tracking signals (VisionTracker → bindings). Written once per frame
+// by Application; read by every source's binding follower. All 0..1. ──
+enum BodySig {
+    BodyPresence = 0, BodyX, BodyY, BodySize, BodyHeadX, BodyHeadY,
+    BodyLeftHandX, BodyLeftHandY, BodyRightHandX, BodyRightHandY,
+    BodyHandsUp, BodyArmSpread, BodyMotion, BodyPinch, BodyHandCount, BodySmile,
+    kBodySignalCount
+};
+struct BodySignalInfo { const char* name; const char* tip; };
+inline const BodySignalInfo kBodySignals[kBodySignalCount] = {
+    {"Presence",     "someone is in front of the camera"},
+    {"Body X",       "where the body is, left to right"},
+    {"Body Y",       "where the body is, top to bottom"},
+    {"Closeness",    "how big the body is in frame (near = 1)"},
+    {"Head X",       "head, left to right"},
+    {"Head Y",       "head, top to bottom"},
+    {"Left Hand X",  "left wrist, left to right"},
+    {"Left Hand Y",  "left wrist height (up = 1)"},
+    {"Right Hand X", "right wrist, left to right"},
+    {"Right Hand Y", "right wrist height (up = 1)"},
+    {"Hands Up",     "hands raised above the head"},
+    {"Arm Spread",   "arms wide open"},
+    {"Motion",       "how much the body is moving"},
+    {"Pinch",        "thumb and index finger touching"},
+    {"Hands",        "number of hands seen (0, 1, 2)"},
+    {"Smile",        "smiling face"},
+};
+inline float g_bodySignals[kBodySignalCount] = {};
+inline bool  g_bodyLive = false;       // tracker running and publishing
+inline bool  g_bodyRequested = false;  // a BODY binding was picked: start the tracker
 
 // Per-parameter audio/MIDI binding
 struct AudioBinding {
@@ -123,11 +158,14 @@ struct AudioBinding {
         // smoothed signal, so only a light symmetric slew survives, purely
         // to hide 7-bit zipper: smoothing slider 0 = instant, 1 = 60ms tau
         // (default 0.85 ≈ 50ms, settles within ~150ms).
-        if (signal == AudioSignal::MidiCC) {
+        // Body tracking is a position, not an envelope: same symmetric
+        // slew, a little longer (smoothing 1 = 0.35 s) to hide tracker jitter.
+        if (signal == AudioSignal::MidiCC || signal == AudioSignal::Body) {
             float s = smoothing;
             if (s < 0.0f) s = 0.0f; else if (s > 1.0f) s = 1.0f;
+            if (signal == AudioSignal::Body) { raw *= gain; raw = raw < 0.0f ? 0.0f : raw > 1.0f ? 1.0f : raw; lastRaw = raw; }
             if (!hasSmoothed) { smoothedValue = raw; hasSmoothed = true; }
-            float tau = s * 0.13f;
+            float tau = s * (signal == AudioSignal::Body ? 0.35f : 0.13f);
             float a = (tau > 1e-4f) ? (1.0f - std::exp(-dt / tau)) : 1.0f;
             smoothedValue += (raw - smoothedValue) * a;
             return rangeMin + smoothedValue * (rangeMax - rangeMin);

@@ -92,6 +92,7 @@ void ShaderClawBridge::refreshManifest() {
             se.description = item.value("description", "");
             se.file = item.value("file", "");
             se.type = item.value("type", "generator");
+            if (item.contains("id") && item["id"].is_number()) se.id = item["id"].get<int>();
 
             if (item.contains("categories") && item["categories"].is_array()) {
                 for (const auto& cat : item["categories"]) {

@@ -79,7 +79,16 @@ public:
         for (const auto& n : m_lastDeviceNames)
             if (n.find("Launch Control") != std::string::npos || n.find("LCXL") != std::string::npos ||
                 n.find("Launchpad") != std::string::npos || n.find("nanoKONTROL") != std::string::npos ||
-                n.find("APC") != std::string::npos)
+                n.find("APC") != std::string::npos || n.find("Alias") != std::string::npos)
+                return true;
+        return false;
+    }
+    // Livid Alias 8 ("Alias_8A ..." in CoreMIDI): 16 knobs CC 1-16, faders
+    // CC 17-24, master fader CC 25, button rows notes 0-7 / 8-15.
+    bool isAlias8() const {
+        for (const auto& n : m_lastDeviceNames)
+            if (n.find("Alias_8") != std::string::npos || n.find("Alias 8") != std::string::npos ||
+                n.find("Alias8") != std::string::npos)
                 return true;
         return false;
     }

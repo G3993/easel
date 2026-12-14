@@ -1,5 +1,9 @@
 #pragma once
+#include <set>
+#include <bitset>
 #include "app/OutputZone.h"
+#include "app/AdvancedOutput.h"
+#include "ui/ZoneEditor.h"
 #include "app/MappingProfile.h"
 #include "app/ProjectorOutput.h"
 #include "app/UndoStack.h"
@@ -47,6 +51,7 @@
 #include "sources/ModelSource.h"
 #ifdef __APPLE__
 #include "sources/VisionTracker.h"
+#include "sources/BodyMpTextures.h"
 #endif
 
 #ifdef HAS_OPENCV
@@ -194,15 +199,25 @@ private:
     // and each zone shows only its own slice, instead of every zone showing
     // the whole picture. Members = zones routed to an output (all zones if
     // fewer than two are routed), in zone order (reversed by `reverse`).
+    struct SpanPlace { float cx = 0, cy = 0, w = 1920, rot = 0; };   // arrangement units (px-ish, y down), rot in degrees (clockwise)
     struct SpanCanvas {
-        int  layout  = 0;      // 0 off, 1 side by side (left->right), 2 stacked (top->bottom)
-        bool reverse = false;  // swap the order of the zones in the span
+        int  layout  = 0;      // 0 off, 1 on (one canvas, zones placed freely)
         std::set<std::string> members;   // zone xformKeys; empty = zones on a projector
+        std::map<std::string, SpanPlace> places;   // per zone xformKey
     } m_span;
     std::vector<OutputZone*> spanZones();
-    // Zone's slice of the span canvas (x, y, w, h normalized, y from the top);
-    // false when span is off or the zone is not a member. totalW/H = canvas px.
-    bool spanSlice(const OutputZone* z, glm::vec4& slice, int* totalW = nullptr, int* totalH = nullptr);
+    bool spanMember(OutputZone* z);
+    void spanPreset(int kind);            // 1 side by side, 2 stacked (members in zone order)
+    // The arranged canvas: bounding box of every member's rotated rectangle.
+    struct SpanInfo { float x0 = 0, y0 = 0, x1 = 1, y1 = 1; int texW = 0, texH = 0; };
+    bool spanInfo(SpanInfo& out);
+    // big-canvas NDC -> this zone's NDC (false = zone not in the span)
+    bool spanZoneMatrix(OutputZone* z, glm::mat3& out, SpanInfo* info = nullptr);
+    // a member's 4 corners in arrangement units: TL, TR, BR, BL of its picture
+    void spanCorners(OutputZone* z, glm::vec2 c[4]);
+    bool m_spanArrangeOpen = false;
+    std::string m_spanSel;                // selected zone key in the arranger
+    void renderSpanArranger();
     bool layerSpans(const Layer* L);
 
 
@@ -298,6 +313,15 @@ private:
     LayerStack m_layerStack;
     std::unordered_map<int, std::unique_ptr<ProjectorOutput>> m_projectors;
     MaskRenderer m_maskRenderer;
+
+    // ── Zone Editor (Dane's Advanced Output: slices + masks per output) ──
+    AdvancedOutputRenderer m_advOutRenderer;
+    ZoneEditor m_zoneEditor;
+    void renderZoneEditor();
+    // The zone's final output texture: its slice/mask render when the Zone
+    // Editor's advanced output is active, else warpFBO. Renders at most once
+    // per composite frame.
+    GLuint zoneOutputTexture(OutputZone& zone);
     // MAPPING-workspace gizmo overlay drawn into the warp output itself so
     // control points + edges are visible on the projector while aligning.
     WarpOverlay m_warpOverlay;
@@ -550,6 +574,14 @@ private:
     // MediaPipe-style body/hand/face tracking via Apple Vision. Toggled
     // from the Camera tab; feeds the DataBus vision.* keys each frame.
     VisionTracker m_visionTracker;
+    BodyMpTextures m_mpBody;   // pose joints + silhouette as textures for mp* shaders
+    // Body tracking as pictures + signals: managed layers "body:camera" /
+    // "body:mask" (BodySource) that shader textures can read, and the BODY
+    // binding signals (g_bodySignals). kind 0 = camera, 1 = silhouette.
+    Layer* ensureBodyLayer(int kind);
+    void startBodyTracker();
+    void restartBodyTracker(const std::string& deviceName);
+    bool m_bodyWant[2] = {false, false};
 #endif
     float m_audioRMS = 0; // backward compat: smoothed audio level
     // Global "Audio -> Shaders" switch. When true, the full AudioFeatures bus is
@@ -780,6 +812,8 @@ private:
     float       m_deckBlend = 0.0f;         // 0 = A on screen, 1 = B
     int         m_deckTarget = 0;           // which deck the XL knobs drive
     BlendMode   m_deckBlendModes[2] = {BlendMode::Normal, BlendMode::Normal};   // per deck: how it sits over the other when on top
+    std::string m_deckGLName;   // the between-row shader deckTick asked for this frame (transition or A/B blend)
+    BlendMode   m_deckMixMode = BlendMode::Normal;   // BLEND between the decks: the top deck blends onto the bottom one (overrides the per-deck modes)
     int         m_showLibraryDeck = -1;
     bool        m_deckGLLive = false;      // a gl-transition is live on the decks this frame (GO or the hand fader)
     int         m_deckGLIn = 1;            // the deck riding IN through it
@@ -796,6 +830,23 @@ private:
     void   deckGo();
     void   takeOverFromShowGlobal();
     void   deckTick(float dt);
+    // SHOW screen FX: surface buttons 1-16 (see shaders/show_fx.frag).
+    // Tap = latch on/off, hold > 0.4 s = momentary (off on release).
+    bool   m_showFxOn[16] = {};
+    float  m_showFxLv[16] = {};
+    double m_showFxPressT[16] = {};
+    bool   m_showFxWasOn[16] = {};
+    bool   m_showFxHeld[16] = {};
+    float  m_showFxGain[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};   // hold = amplify (1..3)
+    float  m_showFxGainTarget[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+    float  m_showFxAmount = 1.0f;
+    void   showFxPress(int i);
+    void   showFxRelease(int i);
+    void   showFxTick(float dt);
+    void   showFxReset();
+    bool   m_fxResetLearn = false;
+    int    m_fxResetCode = -1;   // CC n, or 128+note; -1 = none
+    CompositeEngine::ShowFx showFxFor(const std::vector<std::shared_ptr<Layer>>& layers);
     void   deckTakeSurface(int deck, bool pin);
     bool   m_deckTargetPinned = false;   // false = knobs follow whatever is on air
     // ── show extras: bindable layers that are NOT decks (3D Fluid, a shader
@@ -847,6 +898,21 @@ private:
     // bank, faders): hand toggle / learned-from-traffic first, else the
     // connected device names (live, hot-plug safe).
     bool lcxlMk3();
+    // Livid Alias 8 surface (2 knob rows + 8 faders + master). On when one is
+    // plugged in unless the footer toggle forced an XL layout.
+    bool m_showAlias8Off = false;
+    // Alias 8 LEARN (see a8LearnFeed)
+    int    m_a8LearnStep = -1;
+    double m_a8LearnT0 = 0.0;
+    std::set<int> m_a8Noisy, m_a8Taken;       // surface codes (see surfCode)
+    std::map<int, std::pair<int,int>> m_a8Span;   // code -> {min,max} seen this step
+    void a8LoadMap();
+    void a8LearnStart();
+    void a8LearnAdvance(int code);
+    void a8LearnFeed(const std::vector<MIDIEvent>& events);
+    double m_showNoteT[128] = {};       // last NoteOn time per note (surface pad flash)
+    bool   m_showNoteHeld[128] = {};
+    bool showAlias8() { return false; }   // XL 3 only (Lu 12-05: forget other MIDI surfaces)
 
     // Gallery shader show: built as REAL timeline clips (one layer + one
     // track per picked shader, cross-layer fades between) — the timeline
@@ -881,6 +947,9 @@ private:
     EthereaClient m_ethereaClient;
     EthereaSdkClient m_ethereaSdk;   // SDK control: Cue prompt + primary-model strength
     void drawEthereaSdkPanel();
+    // Write an ISF shader into the ShaderClaw library + manifest (see "+" > Paste code).
+    bool importShaderToLibrary(const std::string& name, const std::string& isfCode,
+                               std::string& outPath, std::string& err);
     CueClient m_cueClient;
     DataBus m_dataBus;
     std::string m_prevTranscript;       // Last full_transcript for diffing

@@ -303,7 +303,8 @@ void GLTransitionLibrary::checkAndReload() {
 std::vector<std::string> GLTransitionLibrary::names() const {
     std::vector<std::string> out;
     out.reserve(m_entries.size());
-    for (auto& kv : m_entries) out.push_back(kv.first);
+    for (auto& kv : m_entries)
+        if (kv.first.empty() || kv.first[0] != '_') out.push_back(kv.first);   // _name = internal (SHOW deck blends)
     std::sort(out.begin(), out.end());
     return out;
 }

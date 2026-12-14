@@ -585,9 +585,32 @@ void CompositeEngine::composite(const std::vector<std::shared_ptr<Layer>>& layer
     }
 
     bool firstLayer = !(scene3D && m_scene->background.a > 0.0f);
+    const bool showFx = !scene3D && showFxActive();
+    bool showFxUnder = false;
     for (int oi = 0; oi < (int)layers.size(); oi++) {
         const int i = order[oi];
         const auto& layer = layers[i];
+
+        // SHOW FX: remember the stack under the top deck (the other screen)
+        if (showFx && layer && layer->visible && m_showFx.anchorId != 0
+            && layer->id == m_showFx.anchorId) {
+            if (m_showFxUnder.width() != m_width || m_showFxUnder.height() != m_height) {
+                if (m_showFxUnder.width() == 0) m_showFxUnder.createHalfFloat(m_width, m_height);
+                else m_showFxUnder.resize(m_width, m_height);
+            }
+            if (firstLayer) {
+                m_showFxUnder.bind();
+                glClearColor(0, 0, 0, 0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            } else {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo[m_current].fboId());
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_showFxUnder.fboId());
+                glBlitFramebuffer(0, 0, m_width, m_height, 0, 0, m_width, m_height,
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            showFxUnder = true;
+        }
 
         // Hard skip — double-click on a floating thumbnail toggles visible.
         // Don't render the layer at all when hidden, so transitions and
@@ -1524,8 +1547,65 @@ void CompositeEngine::composite(const std::vector<std::shared_ptr<Layer>>& layer
         && m_ssaoShader.id() && m_aoApplyShader.id())
         renderSceneAO(camM.proj);
 
+    if (showFx) applyShowFx(showFxUnder);
+
     Framebuffer::unbind();
 
+}
+
+void CompositeEngine::applyShowFx(bool haveUnder) {
+    if (!m_showFxTried) {
+        m_showFxTried = true;
+        m_showFxOk = m_showFxShader.loadFromFiles("shaders/passthrough.vert", "shaders/show_fx.frag");
+        if (!m_showFxOk) std::cerr << "[ShowFx] shader: " << m_showFxShader.lastError() << std::endl;
+    }
+    if (!m_showFxOk) return;
+    int next = 1 - m_current;
+    m_fbo[next].bind();
+    glViewport(0, 0, m_width, m_height);
+    glDisable(GL_BLEND);
+    m_showFxShader.use();
+    m_showFxShader.setMat3("uTransform", glm::mat3(1.0f));
+    m_showFxShader.setBool("uFlipV", false);
+    m_showFxShader.setInt("uComp", 0);
+    m_showFxShader.setInt("uUnder", 1);
+    for (int i = 0; i < 16; i++)
+        m_showFxShader.setFloat("uLv[" + std::to_string(i) + "]", m_showFx.level[i]);
+    m_showFxShader.setFloat("uAmount", m_showFx.amount);
+    m_showFxShader.setFloat("uTime", m_audio.time);
+    m_showFxShader.setFloat("uBass", m_audio.bass);
+    m_showFxShader.setFloat("uBeat", m_audio.beatDecay);
+    m_showFxShader.setVec2("uRes", glm::vec2((float)m_width, (float)m_height));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_fbo[m_current].textureId());
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, haveUnder ? m_showFxUnder.textureId() : m_fbo[m_current].textureId());
+    // FEEDBACK: last frame's output, only when it is really last frame's
+    const bool fbOn = m_showFx.level[15] > 0.001f || m_showFx.level[11] > 0.001f;   // FEEDBACK + GLITCH read last frame
+    const bool hasPrev = fbOn && m_showFxPrev.width() == m_width && m_showFxPrev.height() == m_height
+                         && m_showFxPrevFrame + 1 == m_frame;
+    m_showFxShader.setInt("uPrev", 2);
+    m_showFxShader.setBool("uHasPrev", hasPrev);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, hasPrev ? m_showFxPrev.textureId() : m_fbo[m_current].textureId());
+    m_quad.draw();
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    if (fbOn) {
+        if (m_showFxPrev.width() != m_width || m_showFxPrev.height() != m_height) {
+            if (m_showFxPrev.width() == 0) m_showFxPrev.createHalfFloat(m_width, m_height);
+            else m_showFxPrev.resize(m_width, m_height);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo[next].fboId());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_showFxPrev.fboId());
+        glBlitFramebuffer(0, 0, m_width, m_height, 0, 0, m_width, m_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        m_showFxPrevFrame = m_frame;
+    }
+    m_current = next;
 }
 
 void CompositeEngine::renderSceneAO(const glm::mat4& proj) {

@@ -1,6 +1,9 @@
 #pragma once
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <vector>
+#include <cstdint>
 
 // Apple Vision-based body / hand / face tracking. Owns its own
 // AVCaptureSession (independent of the OpenCV webcam + scene scanner) so
@@ -30,7 +33,37 @@ public:
         // Face
         float faceDetected = 0.0f;
         float smile        = 0.0f;
+        // Whole body (pose): see BodySig in AudioBinding.h
+        float presence = 0.0f;              // a body is in frame
+        float bodyX = 0.5f, bodyY = 0.5f;   // body centre
+        float bodySize = 0.0f;              // body height / frame height
+        float wristLX = 0.5f, wristLY = 0.5f, wristRX = 0.5f, wristRY = 0.5f;
+        float handsUp = 0.0f, armSpread = 0.0f, motion = 0.0f;
+        // 19 Vision body joints (x, y top-left origin, confidence)
+        static constexpr int kJoints = 19;
+        float joints[kJoints][3] = {};
     };
+
+    // A camera picture / silhouette for the GPU side (copied off the
+    // capture thread). bgra: 4 bytes/px, mask: 1 byte/px. Rows top-down.
+    struct Frame { int w = 0, h = 0; uint64_t serial = 0; std::vector<uint8_t> px; };
+    bool copyCamera(Frame& out) const;   // false = nothing newer than out.serial
+    bool copyMask(Frame& out) const;
+
+    // Which camera (localized name substring; empty = system default).
+    // Takes effect on the next start().
+    void setDeviceName(const std::string& n) { std::lock_guard<std::mutex> l(m_mutex); m_deviceName = n; }
+    std::string deviceName() const { std::lock_guard<std::mutex> l(m_mutex); return m_deviceName; }
+    // Mirror like a selfie (people see themselves the right way round).
+    void setMirror(bool m) { m_mirror.store(m); }
+    bool mirror() const { return m_mirror.load(); }
+    void setSegmentEnabled(bool e) { m_segEnabled.store(e); }
+    bool segmentEnabled() const { return m_segEnabled.load(); }
+    void setCameraFrames(bool e) { m_wantCamera.store(e); }
+    bool cameraFramesWanted() const { return m_wantCamera.load(); }
+    // impl side
+    void publishCamera(const uint8_t* bgra, int w, int h, size_t rowBytes, bool mirrorX);
+    void publishMask(const uint8_t* m, int w, int h, size_t rowBytes);
 
     VisionTracker() = default;
     ~VisionTracker();
@@ -61,8 +94,13 @@ private:
     std::atomic<bool> m_faceEnabled{false};
     std::atomic<bool> m_poseEnabled{false};
 
+    std::atomic<bool> m_mirror{true};
+    std::atomic<bool> m_segEnabled{false};
+    std::atomic<bool> m_wantCamera{false};
     mutable std::mutex m_mutex;
     Signals m_signals;
+    std::string m_deviceName;
+    Frame m_cam, m_mask;
 
     // Opaque pointer to the Objective-C capture session holder. Defined
     // in VisionTracker.mm; nullptr when stopped.

@@ -145,6 +145,9 @@ void ModelSource::applyAudioBindings(float level, float bass, float mid, float h
             case AudioSignal::Drop:     raw = drop;     break;
             case AudioSignal::Silence:  raw = silence;  break;
             case AudioSignal::Momentum: raw = momentum; break;
+            case AudioSignal::Body:
+                if (g_bodyLive && b.midiCC >= 0 && b.midiCC < kBodySignalCount) raw = g_bodySignals[b.midiCC]; else have = false;
+                break;
             case AudioSignal::MidiCC: {
                 if (midi && b.midiCC >= 0) {
                     float v = midi->getCCValue(b.midiChannel, b.midiCC);

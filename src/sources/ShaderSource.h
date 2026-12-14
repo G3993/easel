@@ -131,6 +131,7 @@ struct ImageBinding {
     // the ShaderSource OWNS the texture; sourceLayerId stays 0.
     std::string filePath;
     std::shared_ptr<class Texture> ownedTex;
+    bool flippedH = false;      // sample mirrored (selfie-view body camera fed to an un-mirrored shader)
 };
 
 // AudioSignal + AudioBinding moved to a shared header so non-shader sources
@@ -273,6 +274,11 @@ private:
     bool  m_clockInit = false;
     Framebuffer m_motionFbo;
     bool  m_motionActive = false;
+    // TEXTURE "Inside": the kit texture is compiled into the shader so it
+    // drives the shader's own params / clock / colours per pixel. Turned
+    // off (and the shader rebuilt plain) if the injected macros don't compile.
+    bool  m_kitInject = true;
+    std::vector<size_t> kitDriveParams() const;
     bool  m_paused = false;
 public:
     // Deck transport: paused freezes the shader's clock (TIME stops, no
@@ -282,6 +288,23 @@ public:
 private:
     float kitValue(const char* name, float fallback) const;
     void  renderMotionPass();
+    std::string dedupeInputUniforms(const std::string& src) const;
+public:
+    bool  motionPassActive() const { return m_motionActive; }
+    // Body tracking as textures, in the layout ShaderClaw web shaders expect
+    // (MediaPipe names): mpPoseLandmarks = 33x1 joints (x, y-up, 0.5,
+    // visibility), mpSegMask = person silhouette, rows top-down. The app
+    // hands the live textures over once per frame; with none set (or off
+    // macOS) every shader samples an all-zero texture = "nobody there".
+    static void setBodyTextures(GLuint poseTex, GLuint segTex) { s_mpPoseTex = poseTex; s_mpSegTex = segTex; }
+    bool  usesBodyTextures() const { return m_usesBodyTex; }
+private:
+    static GLuint s_mpPoseTex, s_mpSegTex, s_mpZeroTex;
+    bool  m_usesBodyTex = false;
+    bool  m_usesMpTex = false;
+public:
+    bool  kitInsideCompiled() const { return m_kitInject; }
+private:
     void  appendMotionKitInputs();
 
     // ISF metadata

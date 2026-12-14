@@ -161,6 +161,9 @@ struct SceneParams {
                 case AudioSignal::Drop:     raw = drop;     break;
                 case AudioSignal::Silence:  raw = silence;  break;
                 case AudioSignal::Momentum: raw = momentum; break;
+                case AudioSignal::Body:
+                    if (g_bodyLive && b.midiCC >= 0 && b.midiCC < kBodySignalCount) raw = g_bodySignals[b.midiCC]; else have = false;
+                    break;
                 case AudioSignal::MidiCC: {
                     float v = (midiCC && b.midiCC >= 0) ? midiCC(b.midiChannel, b.midiCC) : -1.0f;
                     if (v < 0.0f) have = false; else raw = v;
@@ -230,7 +233,7 @@ struct SceneParams {
             abj["rangeMax"] = ab.rangeMax;
             abj["smoothing"] = ab.smoothing;
             if (ab.character != 0.0f) abj["character"] = ab.character;
-            if (ab.signal == AudioSignal::MidiCC) { abj["midiCC"] = ab.midiCC; abj["midiChannel"] = ab.midiChannel; }
+            if (ab.signal == AudioSignal::MidiCC || ab.signal == AudioSignal::Body) { abj["midiCC"] = ab.midiCC; abj["midiChannel"] = ab.midiChannel; }
             abs.push_back(abj);
         }
         if (!abs.empty()) j["audioBindings"] = abs;

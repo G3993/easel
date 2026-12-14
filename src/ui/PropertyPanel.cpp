@@ -1065,24 +1065,28 @@ void audioBindPopup(const char* popupId, const char* paramLabel,
         {
             bool isMidi = ab.signal == AudioSignal::MidiCC;
             bool isOff  = ab.signal == AudioSignal::None;
-            bool isSnd  = !isMidi && !isOff;
-            const char* segs[3] = {"SOUND", "MIDI", "OFF"};
-            bool on[3] = {isSnd, isMidi, isOff};
-            float segW = (ImGui::GetContentRegionAvail().x - 2 * 4.0f) / 3.0f;
-            for (int i = 0; i < 3; i++) {
-                if (i) ImGui::SameLine(0, 4);
-                // a live signal reads BLUE; MIDI / OFF keep the light pill
-                bool blue = on[i] && i == 0;
-                ImGui::PushStyleColor(ImGuiCol_Button, blue ? ImVec4(0.29f, 0.62f, 1.0f, 0.9f) : on[i] ? ImVec4(0.961f, 0.965f, 0.973f, 0.85f) : ImVec4(1, 1, 1, 0.06f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, blue ? ImVec4(0.35f, 0.68f, 1.0f, 1.0f) : on[i] ? ImVec4(0.961f, 0.965f, 0.973f, 0.95f) : ImVec4(1, 1, 1, 0.14f));
+            bool isBody = ab.signal == AudioSignal::Body;
+            bool isSnd  = !isMidi && !isOff && !isBody;
+            const char* segs[4] = {"SOUND", "BODY", "MIDI", "OFF"};
+            bool on[4] = {isSnd, isBody, isMidi, isOff};
+            float segW = (ImGui::GetContentRegionAvail().x - 3 * 4.0f) / 4.0f;
+            for (int si = 0; si < 4; si++) {
+                // segment 1 (BODY) is new; the rest keep their old meaning (0 SOUND, 1 MIDI, 2 OFF)
+                const int i = si == 0 ? 0 : si == 1 ? 3 : si - 1;
+                if (si) ImGui::SameLine(0, 4);
+                bool blue = on[si] && (si == 0 || si == 1);
+                ImGui::PushStyleColor(ImGuiCol_Button, blue ? ImVec4(0.29f, 0.62f, 1.0f, 0.9f) : on[si] ? ImVec4(0.961f, 0.965f, 0.973f, 0.85f) : ImVec4(1, 1, 1, 0.06f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, blue ? ImVec4(0.35f, 0.68f, 1.0f, 1.0f) : on[si] ? ImVec4(0.961f, 0.965f, 0.973f, 0.95f) : ImVec4(1, 1, 1, 0.14f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, blue ? ImVec4(0.35f, 0.68f, 1.0f, 1.0f) : ImVec4(0.961f, 0.965f, 0.973f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_Text, (on[i] && !blue) ? ImVec4(0.05f, 0.06f, 0.08f, 1.0f) : ImVec4(1, 1, 1, 1));
-                if (ImGui::Button(segs[i], ImVec2(segW, 0))) {
-                    if (i == 0 && !isSnd) ab.signal = AudioSignal::Beat;
+                ImGui::PushStyleColor(ImGuiCol_Text, (on[si] && !blue) ? ImVec4(0.05f, 0.06f, 0.08f, 1.0f) : ImVec4(1, 1, 1, 1));
+                if (ImGui::Button(segs[si], ImVec2(segW, 0))) {
+                    if (i == 3) {
+                        if (!isBody) { ab.signal = AudioSignal::Body; ab.midiCC = BodyRightHandY; ab.hasSmoothed = false; ab.smoothing = 0.5f; }
+                        g_bodyRequested = true;
+                    }
+                    else if (i == 0 && !isSnd) ab.signal = AudioSignal::Beat;
                     else if (i == 1 && !isMidi) {
                         ab.signal = AudioSignal::MidiCC;
-                        // connect a controller if needed and ARM LEARN, so the
-                        // user can just move a knob and it binds (no extra clicks)
                         if (midi) {
                             if (!midi->isOpen()) {
                                 auto devs = midi->listDevices();
@@ -1093,8 +1097,41 @@ void audioBindPopup(const char* popupId, const char* paramLabel,
                     } else if (i == 2) ab.signal = AudioSignal::None;
                 }
                 ImGui::PopStyleColor(4);
+                if (si == 1 && ImGui::IsItemHovered()) ImGui::SetTooltip("follow a person on camera (body tracking)");
             }
-            if (ab.signal != AudioSignal::MidiCC && ab.signal != AudioSignal::None) {
+            if (ab.signal == AudioSignal::Body) {
+                ImGui::Dummy(ImVec2(0, 4));
+                if (!g_bodyLive) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColAccentV);
+                    ImGui::TextWrapped("starting the camera tracker\xe2\x80\xa6 (Sources \xe2\x80\xba Camera \xe2\x80\xba Body Tracking)");
+                    ImGui::PopStyleColor();
+                }
+                float chipW = (ImGui::GetContentRegionAvail().x - 4.0f) * 0.5f;
+                for (int bi = 0; bi < kBodySignalCount; bi++) {
+                    if (bi % 2) ImGui::SameLine(0, 4);
+                    bool sel = ab.midiCC == bi;
+                    ImGui::PushID(bi);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImVec4(0.961f, 0.965f, 0.973f, 0.9f) : ImVec4(1, 1, 1, 0.05f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(0.961f, 0.965f, 0.973f, 1.0f) : ImVec4(1, 1, 1, 0.16f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.26f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.05f, 0.06f, 0.08f, 1.0f) : ImVec4(0.8f, 0.83f, 0.88f, 0.8f));
+                    ImVec2 c0 = ImGui::GetCursorScreenPos();
+                    if (ImGui::Button(kBodySignals[bi].name, ImVec2(chipW, 0))) { ab.midiCC = bi; ab.hasSmoothed = false; }
+                    // live level under each chip
+                    if (g_bodyLive) {
+                        float v = std::clamp(g_bodySignals[bi], 0.0f, 1.0f);
+                        ImVec2 c1 = ImGui::GetItemRectMax();
+                        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(c0.x + 8, c1.y - 3), ImVec2(c0.x + 8 + (chipW - 16) * v, c1.y - 1),
+                                                                  sel ? IM_COL32(40, 110, 230, 255) : IM_COL32(74, 158, 255, 160), 1.0f);
+                    }
+                    ImGui::PopStyleColor(4);
+                    ImGui::PopStyleVar();
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kBodySignals[bi].tip);
+                    ImGui::PopID();
+                }
+            }
+            if (ab.signal != AudioSignal::MidiCC && ab.signal != AudioSignal::None && ab.signal != AudioSignal::Body) {
                 // the sound signals as chips: Beat first, then feel, then the song's arc
                 struct Sig { const char* name; AudioSignal sig; const char* tip; };
                 static const Sig sigs[] = {

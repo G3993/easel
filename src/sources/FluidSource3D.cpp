@@ -400,7 +400,15 @@ void IntegrateParticle(inout Particle p, vec3 pos, float time){
             sin(q.x + 1.3*t)  + cos(q.z + t),
             sin(q.y + 0.7*t)  + cos(q.x + 1.3*t));
         vec3 target = flow * (0.12 * uTurbulence);          // gentle stir speed
-        p.vel = mix(p.vel, target, clamp(0.08*uTurbulence, 0.0, 0.5));
+        // Stir SIDEWAYS, never hold the mass up: the horizontal velocity is
+        // nudged toward the flow, the vertical only lightly and never against
+        // a fall (z = up). Nudging z fully cancelled gravity every step, so
+        // loud music / turbulence kept the whole fluid hanging as a cloud
+        // that filled the screen and never settled back into a pool.
+        float w = clamp(0.08*uTurbulence, 0.0, 0.5);
+        p.vel.xy = mix(p.vel.xy, target.xy, w);
+        float vz = mix(p.vel.z, 0.35*target.z, 0.3*w);
+        p.vel.z = min(vz, max(p.vel.z, 0.0) + 0.02);        // can't be lifted faster than a slow rise
     }
     // Global velocity damping — the key to recoverability. The original look
     // is essentially preserved at rest (a hair of 0.997), but the moment any
@@ -2004,7 +2012,7 @@ void FluidSource3D::setSimUniforms(GLuint prog) {
     glUniform1f(U("uForceAdd"),   m_forceScale - 1.0f);
     glUniform1f(U("uVortex"),     m_vortex + audioPump * 0.8f);
     glUniform1f(U("uVortexLift"), m_vortexLift);
-    glUniform1f(U("uTurbulence"), m_turbulence + audioPump * 1.2f);
+    glUniform1f(U("uTurbulence"), m_turbulence + audioPump * 0.6f);
     glUniform1f(U("uTurbScale"),  m_turbScale);
     glUniform1f(U("uTurbSpeed"),  m_turbSpeed);
     glUniform1f(U("uSphereShape"), isBox() ? 0.0f : m_sphereShape);
@@ -2044,7 +2052,7 @@ void FluidSource3D::setSimUniforms(GLuint prog) {
     glUniform1f(U("uSeedDouble"), m_doubleDensity ? 1.0f : 0.0f);
     glUniform1f(U("uDt"),         std::max(0.05f, m_simSpeed));
     glUniform1f(U("uRestDensity"), std::max(0.1f, m_restDensity));
-    glUniform1f(U("uMaxVel"),     std::max(0.1f, m_maxVel));
+    glUniform1f(U("uMaxVel"),     std::max(0.6f, m_maxVel));   // below ~0.6 gravity can't bring the mass down
     glUniform1f(U("uViscosity"),  m_viscosity);
     glUniform1f(U("uTension"),    m_tension);
     glUniform1f(U("uBounce"),     m_bounce);
@@ -2204,7 +2212,9 @@ void FluidSource3D::renderToOutput() {
         glUniform1f(U("uOrbLight"), m_orbLight);
         glUniform1f(U("uOrbSpec"), m_orbSpec);
     }
-    glUniform1f(U("uSphereScale"), m_sphereScale);
+    // open scene: cap the blobs (a sound binding on Blob Size used to swell them
+    // to 1.5 and the mass filled the frame); the 3D Box is built for big blobs
+    glUniform1f(U("uSphereScale"), isBox() ? m_sphereScale : std::min(m_sphereScale, 0.7f));
     glUniform1f(U("uParticleCube"), m_particleCube ? 1.0f : 0.0f);
     glUniform1i(U("uSurfaceMode"), m_surfaceMode);
     glUniform1f(U("uIsoLevel"), m_isoLevel);
@@ -2516,8 +2526,8 @@ std::vector<FluidSource3D::ParamDef> FluidSource3D::params() {
         // camera / render
         { "brightness",     "Brightness",     &m_brightness,     0.0f,   6.0f,  BL },
         { "rotateSpeed",    "Spin Speed",     &m_rotateSpeed,    0.0f,   2.0f,  BL },
-        { "tilt",           "Tilt",           &m_tilt,          -1.57f,  1.57f, BL },
-        { "zoom",           "Zoom",           &m_zoom,           0.5f,   4.0f,  BL },
+        { "tilt",           "Tilt",           &m_tilt,          -1.15f,  0.6f,  BL },   // never straight down: that view is all liquid
+        { "zoom",           "Zoom",           &m_zoom,           0.5f,   2.2f,  BL },
         { "audioIntensity", "Audio Motion",   &m_audioIntensity, 0.0f,   1.0f,  kBind },
         // physics
         { "gravity",        "Gravity",        &m_gravity,        0.0f,   4.0f,  BL },
@@ -2526,13 +2536,13 @@ std::vector<FluidSource3D::ParamDef> FluidSource3D::params() {
         { "vortex",         "Vortex",         &m_vortex,         0.0f,   3.0f,  BL },
         { "vortexLift",     "Vortex Lift",    &m_vortexLift,    -1.0f,   1.0f,  BL },
         { "turbulence",     "Turbulence",     &m_turbulence,     0.0f,   2.0f,  BL },
-        { "turbScale",      "Turb Scale",     &m_turbScale,      0.25f,  4.0f,  BL },
+        { "turbScale",      "Turb Scale",     &m_turbScale,      0.25f,  2.5f,  BL },
         { "turbSpeed",      "Turb Speed",     &m_turbSpeed,      0.0f,   4.0f,  BL },
         { "forceScale",     "Cohesion",       &m_forceScale,     0.1f,   4.0f,  BL },
         { "viscosity",      "Viscosity",      &m_viscosity,      0.0f,   4.0f,  BL },
         { "tension",        "Surface Tension",&m_tension,        0.0f,   3.0f,  BL },
         { "restDensity",    "Rest Density",   &m_restDensity,    0.4f,   2.5f,  BL },
-        { "maxVel",         "Speed Limit",    &m_maxVel,         0.3f,   4.0f,  BL },
+        { "maxVel",         "Speed Limit",    &m_maxVel,         0.6f,   4.0f,  BL },
         { "damping",        "Damping",        &m_damping,        0.0f,   1.0f,  BL },
         { "bounce",         "Wall Bounce",    &m_bounce,         0.2f,   3.0f,  BL },
         { "simSpeed",       "Sim Speed",      &m_simSpeed,       0.2f,   1.4f,  BL },
@@ -3075,6 +3085,9 @@ void FluidSource3D::applyAudioBindings(float level, float bass, float mid,
             case AudioSignal::Drop:     raw = drop;     break;
             case AudioSignal::Silence:  raw = silence;  break;
             case AudioSignal::Momentum: raw = momentum; break;
+            case AudioSignal::Body:
+                if (g_bodyLive && b.midiCC >= 0 && b.midiCC < kBodySignalCount) raw = g_bodySignals[b.midiCC]; else have = false;
+                break;
             case AudioSignal::MidiCC: {
                 if (midi && b.midiCC >= 0) {
                     float v = midi->getCCValue(b.midiChannel, b.midiCC);

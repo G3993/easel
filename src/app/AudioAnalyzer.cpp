@@ -423,6 +423,11 @@ void AudioAnalyzer::computeBands() {
 // fast-grow (0.1s) / slow-shrink (60s) so there's no pumping. Runs every
 // frame (not just on FFT frames) so the range tracking stays dt-derived.
 void AudioAnalyzer::conditionBands(float dt) {
+    // mic input: room-following floor (see DbAGC::adaptiveFloor)
+    const bool mic = m_requestedIsCapture && !m_deviceId.empty();
+    for (int i = 0; i < 4; i++) m_bandAgc[i].adaptiveFloor = mic;
+    m_rmsAgc.adaptiveFloor = mic;
+    m_subAgc.adaptiveFloor = mic;
     float b[4];
     for (int i = 0; i < 4; i++) b[i] = m_bandAgc[i].norm(m_bandE[i], dt);
     m_rawRMS = m_rmsAgc.norm(m_rmsLin, dt);

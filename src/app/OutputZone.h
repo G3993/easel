@@ -2,6 +2,7 @@
 #include "compositing/CompositeEngine.h"
 #include "render/Framebuffer.h"
 #include "app/AudioAnalyzer.h"
+#include "app/AdvancedOutput.h"
 #include "scene/SceneParams.h"
 #include "sources/SceneKnobSource.h"
 #ifdef HAS_NDI
@@ -91,6 +92,11 @@ struct OutputZone {
     // rename (e.g. agent ensureZoneNdi on an already-live zone) recreates
     // the sender instead of silently keeping the old wire name.
     std::string ndiActiveName;
+
+    // Resolume-style slices + masks (Zone Editor, from Dane's Advanced
+    // Output). When adv.active() the zone's final output is the slice
+    // render (Application::zoneOutputTexture) instead of warpFBO.
+    AdvancedOutputConfig adv;
 
     // --- Per-zone microphone (push-to-talk) ---------------------------------
     // Lets multi-floor/multi-room installs give each zone its own independent

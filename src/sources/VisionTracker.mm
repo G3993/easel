@@ -30,7 +30,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     const bool wantHand = self.owner->handEnabled();
     const bool wantFace = self.owner->faceEnabled();
     const bool wantPose = self.owner->poseEnabled();
-    if (!wantHand && !wantFace && !wantPose) return;
+    const bool wantSeg  = self.owner->segmentEnabled();
+    const bool mirror   = self.owner->mirror();
+
+    // the camera picture itself (same frame the tracking sees, so a shader
+    // fed this camera lines up with the body signals and the silhouette)
+    if (self.owner->cameraFramesWanted()) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        const uint8_t* base = (const uint8_t*)CVPixelBufferGetBaseAddress(pixelBuffer);
+        if (base) self.owner->publishCamera(base, (int)CVPixelBufferGetWidth(pixelBuffer), (int)CVPixelBufferGetHeight(pixelBuffer),
+                                            CVPixelBufferGetBytesPerRow(pixelBuffer), mirror);
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    }
+    if (!wantHand && !wantFace && !wantPose && !wantSeg) return;
 
     NSMutableArray<VNRequest*>* requests = [NSMutableArray array];
 
@@ -51,13 +63,22 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         faceReq = [[VNDetectFaceLandmarksRequest alloc] init];
         [requests addObject:faceReq];
     }
+    VNGeneratePersonSegmentationRequest* segReq = nil;
+    if (wantSeg) {
+        if (@available(macOS 12.0, *)) {
+            segReq = [[VNGeneratePersonSegmentationRequest alloc] init];
+            segReq.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+            segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+            [requests addObject:segReq];
+        }
+    }
     if (requests.count == 0) return;
 
     // The front camera is mirrored; Vision's coordinate origin is the
     // bottom-left. We flip Y on read so signals match shader-UV / SC3.
     VNImageRequestHandler* handler =
         [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixelBuffer
-                                                 orientation:kCGImagePropertyOrientationUpMirrored
+                                                 orientation:(mirror ? kCGImagePropertyOrientationUpMirrored : kCGImagePropertyOrientationUp)
                                                      options:@{}];
     NSError* err = nil;
     if (![handler performRequests:requests error:&err]) {
@@ -65,6 +86,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     VisionTracker::Signals sig;
+    VisionTracker::Signals prev = self.owner->signals();
+
+    // ── Silhouette ─────────────────────────────────────────────────
+    if (segReq && segReq.results.count > 0) {
+        CVPixelBufferRef mb = segReq.results.firstObject.pixelBuffer;
+        if (mb) {
+            CVPixelBufferLockBaseAddress(mb, kCVPixelBufferLock_ReadOnly);
+            const uint8_t* mbase = (const uint8_t*)CVPixelBufferGetBaseAddress(mb);
+            if (mbase) self.owner->publishMask(mbase, (int)CVPixelBufferGetWidth(mb), (int)CVPixelBufferGetHeight(mb),
+                                               CVPixelBufferGetBytesPerRow(mb));
+            CVPixelBufferUnlockBaseAddress(mb, kCVPixelBufferLock_ReadOnly);
+        }
+    }
 
     // ── Hands ──────────────────────────────────────────────────────
     if (handReq) {
@@ -115,6 +149,58 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 sig.headX = (float)nose.location.x;
                 sig.headY = 1.0f - (float)nose.location.y;
                 sig.poseConfidence = (float)nose.confidence;
+            }
+            // every joint, then the whole-body signals built from them
+            static NSArray<VNHumanBodyPoseObservationJointName>* names = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                // this file is MRC (no -fobjc-arc): retain, or the literal is
+                // autoreleased after the first frame and the next one crashes
+                names = [@[VNHumanBodyPoseObservationJointNameNose, VNHumanBodyPoseObservationJointNameLeftEye,
+                          VNHumanBodyPoseObservationJointNameRightEye, VNHumanBodyPoseObservationJointNameLeftEar,
+                          VNHumanBodyPoseObservationJointNameRightEar, VNHumanBodyPoseObservationJointNameNeck,
+                          VNHumanBodyPoseObservationJointNameLeftShoulder, VNHumanBodyPoseObservationJointNameRightShoulder,
+                          VNHumanBodyPoseObservationJointNameLeftElbow, VNHumanBodyPoseObservationJointNameRightElbow,
+                          VNHumanBodyPoseObservationJointNameLeftWrist, VNHumanBodyPoseObservationJointNameRightWrist,
+                          VNHumanBodyPoseObservationJointNameRoot, VNHumanBodyPoseObservationJointNameLeftHip,
+                          VNHumanBodyPoseObservationJointNameRightHip, VNHumanBodyPoseObservationJointNameLeftKnee,
+                          VNHumanBodyPoseObservationJointNameRightKnee, VNHumanBodyPoseObservationJointNameLeftAnkle,
+                          VNHumanBodyPoseObservationJointNameRightAnkle] retain];
+            });
+            float minY = 1, maxY = 0, sx = 0, sy = 0, n = 0;
+            for (int j = 0; j < VisionTracker::Signals::kJoints && j < (int)names.count; j++) {
+                VNRecognizedPoint* rp = [p recognizedPointForJointName:names[j] error:&e2];
+                if (!rp || rp.confidence < 0.15f) continue;
+                float x = (float)rp.location.x, y = 1.0f - (float)rp.location.y;
+                sig.joints[j][0] = x; sig.joints[j][1] = y; sig.joints[j][2] = (float)rp.confidence;
+                minY = fminf(minY, y); maxY = fmaxf(maxY, y); sx += x; sy += y; n += 1;
+            }
+            auto J = [&](int j) { return sig.joints[j][2] > 0.0f; };
+            if (n >= 3) {
+                sig.presence = 1.0f;
+                sig.bodyX = sx / n; sig.bodyY = sy / n;
+                sig.bodySize = fminf(1.0f, (maxY - minY) * 1.1f);
+                // keep "left / right" as the viewer sees them on the projection
+                int L = 10, R = 11;
+                if (J(L)) { sig.wristLX = sig.joints[L][0]; sig.wristLY = 1.0f - sig.joints[L][1]; }
+                if (J(R)) { sig.wristRX = sig.joints[R][0]; sig.wristRY = 1.0f - sig.joints[R][1]; }
+                float headY = J(0) ? sig.joints[0][1] : (J(5) ? sig.joints[5][1] - 0.08f : minY);
+                float up = 0, cnt = 0;
+                for (int w : {L, R}) if (J(w)) { up += fminf(1.0f, fmaxf(0.0f, (headY - sig.joints[w][1]) * 6.0f + 0.5f)); cnt += 1; }
+                sig.handsUp = cnt > 0 ? up / cnt : 0.0f;
+                float shoulderW = (J(6) && J(7)) ? fabsf(sig.joints[6][0] - sig.joints[7][0]) : 0.12f;
+                if (J(L) && J(R)) sig.armSpread = fminf(1.0f, fmaxf(0.0f, (fabsf(sig.joints[L][0] - sig.joints[R][0]) / fmaxf(0.02f, shoulderW) - 1.0f) / 3.0f));
+                // motion: mean joint travel since the last frame, eased
+                float mv = 0, mc = 0;
+                for (int j = 0; j < VisionTracker::Signals::kJoints; j++)
+                    if (sig.joints[j][2] > 0 && prev.joints[j][2] > 0) {
+                        float dx = sig.joints[j][0] - prev.joints[j][0], dy = sig.joints[j][1] - prev.joints[j][1];
+                        mv += sqrtf(dx * dx + dy * dy); mc += 1;
+                    }
+                float inst = mc > 0 ? fminf(1.0f, (mv / mc) * 40.0f) : 0.0f;
+                sig.motion = prev.motion + (inst - prev.motion) * (inst > prev.motion ? 0.5f : 0.12f);
+            } else {
+                sig.motion = prev.motion * 0.9f;
             }
         }
     }
@@ -185,8 +271,18 @@ bool VisionTracker::start() {
     AVCaptureSession* session = [[AVCaptureSession alloc] init];
     session.sessionPreset = AVCaptureSessionPreset640x480;  // plenty for tracking
 
-    AVCaptureDevice* device =
-        [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    AVCaptureDevice* device = nil;
+    std::string want = deviceName();
+    if (!want.empty()) {
+        AVCaptureDeviceDiscoverySession* ds = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternalUnknown]
+                                  mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+        NSString* w = [NSString stringWithUTF8String:want.c_str()];
+        for (AVCaptureDevice* dv in ds.devices)
+            if ([dv.localizedName isEqualToString:w] || [dv.localizedName containsString:w]) { device = dv; break; }
+    }
+    if (!device) device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (device) NSLog(@"[VisionTracker] camera: %@", device.localizedName);
     if (!device) {
         NSLog(@"[VisionTracker] no video capture device");
         return false;
@@ -247,4 +343,39 @@ void VisionTracker::publish(const Signals& s) {
 VisionTracker::Signals VisionTracker::signals() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_signals;
+}
+
+void VisionTracker::publishCamera(const uint8_t* bgra, int w, int h, size_t rowBytes, bool mirrorX) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_cam.w = w; m_cam.h = h;
+    m_cam.px.resize((size_t)w * h * 4);
+    for (int y = 0; y < h; y++) {
+        const uint8_t* src = bgra + (size_t)y * rowBytes;
+        uint8_t* dst = m_cam.px.data() + (size_t)y * w * 4;
+        if (!mirrorX) memcpy(dst, src, (size_t)w * 4);
+        else for (int x = 0; x < w; x++) memcpy(dst + (size_t)x * 4, src + (size_t)(w - 1 - x) * 4, 4);
+    }
+    m_cam.serial++;
+}
+
+void VisionTracker::publishMask(const uint8_t* m, int w, int h, size_t rowBytes) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_mask.w = w; m_mask.h = h;
+    m_mask.px.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) memcpy(m_mask.px.data() + (size_t)y * w, m + (size_t)y * rowBytes, (size_t)w);
+    m_mask.serial++;
+}
+
+bool VisionTracker::copyCamera(Frame& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_cam.serial == out.serial || m_cam.w <= 0) return false;
+    out = m_cam;
+    return true;
+}
+
+bool VisionTracker::copyMask(Frame& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_mask.serial == out.serial || m_mask.w <= 0) return false;
+    out = m_mask;
+    return true;
 }

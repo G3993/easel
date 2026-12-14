@@ -43,6 +43,12 @@ public:
     // are rendered as cards in a world (camera + sun + shadow map) instead
     // of a flat stack. nullptr / disabled = the classic 2D path.
     void setScene(const SceneParams* scene) { m_scene = scene; }
+    // SHOW page screen FX (the 16 surface buttons): a post pass over the
+    // finished output. anchorId = the top deck; the stack under it is
+    // snapshotted so the effects can play the two screens off each other
+    // (0 = no second screen, the output folds onto itself).
+    struct ShowFx { float level[16] = {}; uint32_t anchorId = 0; float amount = 1.0f; };
+    void setShowFx(const ShowFx& fx) { m_showFx = fx; }
     bool scene3D() const { return m_scene && m_scene->enabled; }
     float time() const { return m_audio.time; }
 
@@ -90,6 +96,18 @@ private:
     // m_glTransitionFBO to avoid conflicts when both layer-level and
     // between-row transitions run in the same frame.
     Framebuffer m_betweenRowFBO;
+
+    ShowFx m_showFx;
+    Framebuffer m_showFxUnder;          // stack under the top deck
+    Framebuffer m_showFxPrev;           // last FX frame (FEEDBACK)
+    uint64_t m_showFxPrevFrame = 0;     // m_frame the prev copy was taken
+    ShaderProgram m_showFxShader;
+    bool m_showFxTried = false, m_showFxOk = false;
+    bool showFxActive() const {
+        for (float v : m_showFx.level) if (v > 0.001f) return true;
+        return false;
+    }
+    void applyShowFx(bool haveUnder);
 
     // Lazy-loaded ISF transition shaders, keyed by their file path. Kept
     // alive ACROSS transition windows (LRU-capped) so a timeline that fires

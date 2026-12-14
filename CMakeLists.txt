@@ -280,7 +280,7 @@ add_executable(test_shaders
     src/app/MIDIManager.cpp
 )
 if(APPLE)
-    target_sources(test_shaders PRIVATE src/app/MIDIManager_mac.mm)
+    target_sources(test_shaders PRIVATE src/app/MIDIManager_mac.mm src/sources/VisionTracker.mm)
 endif()
 if(WIN32)
     target_compile_definitions(test_shaders PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -291,6 +291,8 @@ if(APPLE)
     target_link_libraries(test_shaders PRIVATE
         "-framework CoreMIDI"
         "-framework CoreFoundation"
+        "-framework Foundation" "-framework AVFoundation" "-framework Vision"
+        "-framework CoreMedia" "-framework CoreVideo"
     )
 endif()
 

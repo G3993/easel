@@ -1,4 +1,10 @@
+#include <array>
 #include "app/Application.h"
+#include "sources/ShaderImport.h"
+#include <regex>
+#ifdef __APPLE__
+#include "sources/BodySource.h"
+#endif
 #include "ui/ParamRow.h"
 #include "ui/LucideIcons.h"
 #include "sources/ImageSource.h"
@@ -52,6 +58,8 @@ static std::string fitWithEllipsis(const std::string& text, float maxW) {
 // library tile on that deck, through the same click path as the mouse.
 static int         s_dbgPickDeck = -1;
 static std::string s_dbgPickPath;
+static bool s_dbgPasteOpen = false;   // OSC /easel/ui paste 1: open the Paste shader window (test harness)
+static bool s_dbgPasteImport = false; // OSC /easel/ui paste import: press Import (test harness)
 static std::string s_dbgGalleryPick;   // OSC /easel/ui gallerypick <path>: a gallery tile click (test harness)
 static bool isDeckKey(const std::string& k) { return k == kDeckKey[0] || k == kDeckKey[1]; }
 static bool isSimToken(const std::string& p) {
@@ -100,6 +108,62 @@ constexpr int kMk3KnobC[8]     = {29, 30, 31, 32, 33, 34, 35, 36};
 constexpr int kMk3Fader[8]     = { 5,  6,  7,  8,  9, 10, 11, 12};
 constexpr int kMk3BtnRow1[8]   = {37, 38, 39, 40, 41, 42, 43, 44};
 constexpr int kMk3BtnRow2[8]   = {45, 46, 47, 48, 49, 50, 51, 52};
+// Livid Alias 8 map — whatever LEARN captured from the hardware (saved in
+// prefs "alias8Map", 41 ints: 16 knobs, 8 faders, master, 16 buttons).
+// Buttons: 0-127 = note, 128+n = CC n. Defaults = the Livid factory map.
+int kA8KnobA[8]      = { 1,  2,  3,  4,  5,  6,  7,  8};
+int kA8KnobB[8]      = { 9, 10, 11, 12, 13, 14, 15, 16};
+int kA8Fader[8]      = {17, 18, 19, 20, 21, 22, 23, 24};
+int kA8Master        = 25;
+constexpr int kA8None[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+int kA8BtnRow1[8]    = { 0,  1,  2,  3,  4,  5,  6,  7};
+int kA8BtnRow2[8]    = { 8,  9, 10, 11, 12, 13, 14, 15};
+constexpr int kA8Steps = 41;
+int& a8Slot(int step) {
+    if (step < 8)  return kA8KnobA[step];
+    if (step < 16) return kA8KnobB[step - 8];
+    if (step < 24) return kA8Fader[step - 16];
+    if (step == 24) return kA8Master;
+    if (step < 33) return kA8BtnRow1[step - 25];
+    return kA8BtnRow2[step - 33];
+}
+// Surface control codes: 0-127 = CC on any channel (the XLs);
+// 1000 + ch*128 + cc = CC on ONE channel (an Alias 8 whose controls are
+// spread over channels and reuse numbers). Buttons add note codes:
+// 0-127 note any channel, 128+n CC n (legacy), 5000 + ch*128 + n note on ch,
+// 1000+... CC on ch.
+inline int  surfCh(int code) { return code >= 1000 && code < 5000 ? (code - 1000) / 128 : -1; }
+inline int  surfCC(int code) { return code >= 1000 && code < 5000 ? (code - 1000) % 128 : code; }
+inline int  surfCode(int ch, int cc) { return 1000 + ch * 128 + cc; }
+// Does this event press the button stored as `code`?
+inline bool a8BtnHit(int code, const MIDIEvent& ev) {
+    if (ev.value <= 0 || code < 0) return false;
+    if (ev.type == 1) {
+        if (code < 128) return ev.number == code;
+        if (code >= 5000) return (code - 5000) / 128 == ev.channel && (code - 5000) % 128 == ev.number;
+        return false;
+    }
+    if (ev.type == 0) {
+        if (code >= 128 && code < 256) return ev.number == code - 128 && ev.value >= 64;
+        if (code >= 1000 && code < 5000) return surfCh(code) == ev.channel && surfCC(code) == ev.number && ev.value >= 64;
+    }
+    return false;
+}
+// Does this event RELEASE the button stored as `code`? (NoteOff / NoteOn 0 /
+// a CC button falling under 64)
+inline bool a8BtnUp(int code, const MIDIEvent& ev) {
+    if (code < 0) return false;
+    if (ev.type == 2 || (ev.type == 1 && ev.value == 0)) {
+        if (code < 128) return ev.number == code;
+        if (code >= 5000) return (code - 5000) / 128 == ev.channel && (code - 5000) % 128 == ev.number;
+        return false;
+    }
+    if (ev.type == 0 && ev.value < 64) {
+        if (code >= 128 && code < 256) return ev.number == code - 128;
+        if (code >= 1000 && code < 5000) return surfCh(code) == ev.channel && surfCC(code) == ev.number;
+    }
+    return false;
+}
 }
 
 // Mask shapes live in 0-1 UV of the surface they clip, so a preset built
@@ -489,6 +553,10 @@ const std::string& Application::zoneXformKey(OutputZone& z) {
 }
 
 // ── SPAN canvas ─────────────────────────────────────────────────────────
+// Like macOS "Arrange Displays": each member zone is a rectangle (its own
+// aspect) placed, sized and rotated freely on one canvas. Layers that span
+// render once at the canvas's bounding box and every zone shows exactly the
+// part of it that its rectangle covers.
 std::vector<OutputZone*> Application::spanZones() {
     std::vector<OutputZone*> out;
     if (m_span.layout == 0) return out;
@@ -498,28 +566,100 @@ std::vector<OutputZone*> Application::spanZones() {
         for (auto& zp : m_zones) if (zp && zp->outputDest == OutputDest::Fullscreen) out.push_back(zp.get());
     }
     if (out.size() < 2) { out.clear(); return out; }
-    if (m_span.reverse) std::reverse(out.begin(), out.end());
+    // a member never placed joins to the right of what is there
+    float right = -1e30f, top = 0; bool anyPlaced = false;
+    for (auto* z : out) {
+        auto it = m_span.places.find(zoneXformKey(*z));
+        if (it == m_span.places.end()) continue;
+        glm::vec2 c[4]; spanCorners(z, c);
+        for (auto& p : c) right = std::max(right, p.x);
+        if (!anyPlaced) top = c[0].y;
+        anyPlaced = true;
+    }
+    for (auto* z : out) {
+        const std::string& k = zoneXformKey(*z);
+        if (m_span.places.count(k)) continue;
+        SpanPlace p; p.w = (float)std::max(1, z->width);
+        float h = p.w * z->height / std::max(1, z->width);
+        float x0 = anyPlaced ? right : 0.0f;
+        p.cx = x0 + p.w * 0.5f; p.cy = top + h * 0.5f;
+        m_span.places[k] = p;
+        right = x0 + p.w; anyPlaced = true;
+    }
     return out;
 }
 
-bool Application::spanSlice(const OutputZone* z, glm::vec4& slice, int* totalW, int* totalH) {
+void Application::spanCorners(OutputZone* z, glm::vec2 c[4]) {
+    SpanPlace p;
+    auto it = m_span.places.find(zoneXformKey(*z));
+    if (it != m_span.places.end()) p = it->second;
+    float hw = p.w * 0.5f, hh = hw * z->height / std::max(1, z->width);
+    float r = glm::radians(p.rot), cs = std::cos(r), sn = std::sin(r);
+    const glm::vec2 loc[4] = { {-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh} };
+    for (int i = 0; i < 4; i++)
+        c[i] = glm::vec2(p.cx + cs * loc[i].x - sn * loc[i].y, p.cy + sn * loc[i].x + cs * loc[i].y);
+}
+
+bool Application::spanMember(OutputZone* z) {
+    if (!z) return false;
+    if (!m_span.members.empty()) return m_span.members.count(zoneXformKey(*z)) > 0;
+    return z->outputDest == OutputDest::Fullscreen;
+}
+
+void Application::spanPreset(int kind) {
+    int saved = m_span.layout; m_span.layout = 1;
+    auto zs = spanZones();
+    m_span.layout = saved;
+    float at = 0;
+    for (auto* z : zs) {
+        SpanPlace p; p.w = (float)std::max(1, z->width);
+        float h = p.w * z->height / std::max(1, z->width);
+        if (kind == 2) { p.cx = p.w * 0.5f; p.cy = at + h * 0.5f; at += h; }
+        else           { p.cx = at + p.w * 0.5f; p.cy = h * 0.5f; at += p.w; }
+        m_span.places[zoneXformKey(*z)] = p;
+    }
+}
+
+bool Application::spanInfo(SpanInfo& o) {
     auto zs = spanZones();
     if (zs.empty()) return false;
-    const bool side = (m_span.layout == 1);
-    int sum = 0, mx = 0, at = -1, off = 0;
-    for (size_t i = 0; i < zs.size(); i++) {
-        int along  = side ? zs[i]->width  : zs[i]->height;
-        int across = side ? zs[i]->height : zs[i]->width;
-        if (zs[i] == z) { at = (int)i; off = sum; }
-        sum += std::max(1, along);
-        mx = std::max(mx, across);
+    o.x0 = o.y0 = 1e30f; o.x1 = o.y1 = -1e30f;
+    float ppu = 0;   // canvas pixels per arrangement unit: enough for the sharpest zone
+    for (auto* z : zs) {
+        glm::vec2 c[4]; spanCorners(z, c);
+        for (auto& p : c) { o.x0 = std::min(o.x0, p.x); o.y0 = std::min(o.y0, p.y); o.x1 = std::max(o.x1, p.x); o.y1 = std::max(o.y1, p.y); }
+        ppu = std::max(ppu, (float)z->width / std::max(1.0f, m_span.places[zoneXformKey(*z)].w));
     }
-    if (totalW) *totalW = side ? sum : mx;
-    if (totalH) *totalH = side ? mx : sum;
-    if (at < 0) return false;
-    int along = std::max(1, side ? z->width : z->height);
-    float a0 = (float)off / sum, aw = (float)along / sum;
-    slice = side ? glm::vec4(a0, 0.0f, aw, 1.0f) : glm::vec4(0.0f, a0, 1.0f, aw);
+    double W = std::max(1.0f, o.x1 - o.x0) * ppu, H = std::max(1.0f, o.y1 - o.y0) * ppu;
+    double cap = 3840.0 * 2160.0, k = W * H > cap ? std::sqrt(cap / (W * H)) : 1.0;
+    o.texW = std::max(16, (int)(W * k)); o.texH = std::max(16, (int)(H * k));
+    return true;
+}
+
+bool Application::spanZoneMatrix(OutputZone* z, glm::mat3& out, SpanInfo* infoOut) {
+    SpanInfo in;
+    if (!spanInfo(in)) return false;
+    auto zs = spanZones();
+    if (std::find(zs.begin(), zs.end(), z) == zs.end()) return false;
+    if (infoOut) *infoOut = in;
+    const SpanPlace& p = m_span.places[zoneXformKey(*z)];
+    float hw = p.w * 0.5f, hh = hw * z->height / std::max(1, z->width);
+    // affine helper: [a b tx; c d ty]
+    auto aff = [](float a, float b, float c, float d, float tx, float ty) {
+        glm::mat3 m(1.0f);
+        m[0][0] = a; m[1][0] = b; m[2][0] = tx;
+        m[0][1] = c; m[1][1] = d; m[2][1] = ty;
+        return m;
+    };
+    float bw = in.x1 - in.x0, bh = in.y1 - in.y0;
+    // big NDC (y up) -> arrangement (y down)
+    glm::mat3 B = aff(bw * 0.5f, 0, 0, -bh * 0.5f, (in.x0 + in.x1) * 0.5f, (in.y0 + in.y1) * 0.5f);
+    // arrangement -> zone local (un-rotate about the centre) -> zone NDC (y up)
+    float r = glm::radians(p.rot), cs = std::cos(r), sn = std::sin(r);
+    glm::mat3 T = aff(1, 0, 0, 1, -p.cx, -p.cy);
+    glm::mat3 Rinv = aff(cs, sn, -sn, cs, 0, 0);
+    glm::mat3 N = aff(1.0f / hw, 0, 0, -1.0f / hh, 0, 0);
+    out = N * Rinv * T * B;
     return true;
 }
 
@@ -1086,6 +1226,7 @@ bool Application::init() {
     // (opt-in), on in the house build where the controller lives.
 #ifdef EASEL_FEATURED_PACK
     m_midiUserDisconnected = !easelPrefsLoad().value("midiEnabled", false);
+    m_fxResetCode = easelPrefsLoad().value("fxResetCode", -1);
 #else
     m_midiUserDisconnected = !easelPrefsLoad().value("midiEnabled", true);
 #endif
@@ -1716,7 +1857,7 @@ void Application::run() {
                 if (Layer* in = deckLayer(m_deckGLIn)) {
                     in->betweenRowActive   = true;
                     in->betweenRowProgress = m_deckGLProgress;
-                    in->betweenRowGLName   = m_deckTransition;
+                    in->betweenRowGLName   = m_deckGLName;
                     in->betweenRowShaderPath.clear();
                 }
             }
@@ -2617,6 +2758,7 @@ void Application::updateSources() {
     usageTick(audioBindDt);
     memoryTick();
     deckTick(audioBindDt);
+    showFxTick(audioBindDt);
 
     // ── "Listening" signals (time-aware musical dynamics) ─────────────────
     // Computed once per frame from the analyzer's structure layer, shared by
@@ -2733,12 +2875,8 @@ void Application::updateSources() {
                     if (sw == 0 || sh == 0) { sw = activeZone().width; sh = activeZone().height; }
                     // SPAN: render once at the whole span canvas (each zone
                     // shows its slice). Capped near 4K pixel count.
-                    int tw = 0, th = 0; glm::vec4 sl;
-                    if (layerSpans(layer.get()) && spanSlice(spanZones().front(), sl, &tw, &th)) {
-                        double px = (double)tw * th, cap = 3840.0 * 2160.0;
-                        double k = px > cap ? std::sqrt(cap / px) : 1.0;
-                        sw = std::max(16, (int)(tw * k)); sh = std::max(16, (int)(th * k));
-                    }
+                    SpanInfo si;
+                    if (layerSpans(layer.get()) && spanInfo(si)) { sw = si.texW; sh = si.texH; }
                 }
                 shaderSrc->setResolution(sw, sh);
                 // Baked-in audio reactivity removed: shaders no longer receive
@@ -2866,6 +3004,27 @@ void Application::updateSources() {
                 // Live-stream inputs: an image input named "liveStream" is fed
                 // from the WebRTC/WHEP stream layer (the WebRTC Stream shader),
                 // so it works on SHOW decks without picking a texture by hand.
+#ifdef __APPLE__
+                // Body inputs: an image input named "bodyMask" / "bodyCamera"
+                // reads the tracker's silhouette / camera picture.
+                for (const auto& in : shaderSrc->inputs()) {
+                    // ("camTex" on a ShaderClaw body shader = the same camera)
+                    const bool mpCam = in.name == "camTex" && shaderSrc->usesBodyTextures();
+                    if (in.type != "image" || (in.name != "bodyMask" && in.name != "bodyCamera" && !mpCam)) continue;
+                    auto& b = shaderSrc->imageBindings()[in.name];
+                    if (!b.filePath.empty()) continue;
+                    const char* key = in.name == "bodyMask" ? "body:mask" : "body:camera";
+                    bool alive = false;
+                    for (int j = 0; j < m_layerStack.count(); j++)
+                        if (m_layerStack[j] && m_layerStack[j]->managedKey == key) {
+                            if (!b.sourceLayerId) b.sourceLayerId = m_layerStack[j]->id;
+                            alive = b.sourceLayerId == m_layerStack[j]->id || alive;
+                        }
+                    if (b.sourceLayerId) for (int j = 0; j < m_layerStack.count(); j++)
+                        if (m_layerStack[j] && m_layerStack[j]->id == b.sourceLayerId) alive = true;
+                    if (!alive) { b.sourceLayerId = 0; m_bodyWant[in.name == "bodyMask" ? 1 : 0] = true; }
+                }
+#endif
                 for (const auto& in : shaderSrc->inputs()) {
                     if (in.type != "image" || in.name != "liveStream") continue;
                     auto& b = shaderSrc->imageBindings()[in.name];
@@ -2894,6 +3053,12 @@ void Application::updateSources() {
                             binding.width = srcLayer->source->width();
                             binding.height = srcLayer->source->height();
                             binding.flippedV = srcLayer->source->isFlippedV();
+#ifdef __APPLE__
+                            // mp* shaders mirror for themselves: give them the
+                            // camera the way the lens sees it.
+                            binding.flippedH = shaderSrc->usesBodyTextures() &&
+                                srcLayer->managedKey == "body:camera" && m_visionTracker.mirror();
+#endif
                             break;
                         }
                     }
@@ -3143,6 +3308,82 @@ void Application::updateSources() {
     // own capture session/queue; here we just pull the latest snapshot
     // and publish into the same numeric keys shaders bind to (see
     // DataBus::availableNumericKeys / vision.*).
+    // ── body tracking: start on demand, feed the BODY binding signals ──
+    {
+        for (int k = 0; k < 2; k++) if (m_bodyWant[k]) { m_bodyWant[k] = false; ensureBodyLayer(k); }
+        if (g_bodyRequested) { g_bodyRequested = false; startBodyTracker(); }
+        static double s_bodyScan = -10.0;
+        double nowB = glfwGetTime();
+        bool haveCam = false, haveMask = false;
+        for (int i = 0; i < m_layerStack.count(); i++) {
+            auto& l = m_layerStack[i];
+            if (!l) continue;
+            if (l->managedKey == "body:camera") haveCam = true;
+            if (l->managedKey == "body:mask")   haveMask = true;
+        }
+        // ShaderClaw body shaders (mpPoseLandmarks / mpSegMask) want the
+        // joints + silhouette as textures.
+        bool needMp = false;
+        for (int i = 0; i < m_layerStack.count() && !needMp; i++) {
+            auto& l = m_layerStack[i];
+            if (l && l->source && l->source->isShader() &&
+                static_cast<ShaderSource*>(l->source.get())->usesBodyTextures()) needMp = true;
+        }
+        m_visionTracker.setCameraFrames(haveCam);
+        m_visionTracker.setSegmentEnabled(haveMask || needMp);
+        if (needMp) {
+            static double s_mpLast = nowB;
+            float dtB = (float)std::min(0.1, std::max(0.0, nowB - s_mpLast));
+            s_mpLast = nowB;
+            m_mpBody.update(m_visionTracker, m_visionTracker.isRunning() && m_visionTracker.poseEnabled(), dtB);
+            ShaderSource::setBodyTextures(m_mpBody.poseTex(), m_mpBody.segTex());
+        }
+        if (!m_visionTracker.isRunning() && nowB - s_bodyScan > 1.0) {
+            // a project/shader with BODY bindings (or a body picture) wakes the tracker
+            s_bodyScan = nowB;
+            bool need = haveCam || haveMask || needMp;
+            for (int i = 0; i < m_layerStack.count() && !need; i++) {
+                auto& l = m_layerStack[i];
+                if (!l || !l->source || !l->source->isShader()) continue;
+                for (auto& kv : static_cast<ShaderSource*>(l->source.get())->audioBindings())
+                    if (kv.second.signal == AudioSignal::Body) { need = true; break; }
+            }
+            if (need) startBodyTracker();
+        }
+        g_bodyLive = m_visionTracker.isRunning() && (m_visionTracker.poseEnabled() || m_visionTracker.handEnabled());
+        if (g_bodyLive) {
+            auto vs = m_visionTracker.signals();
+            float* b = g_bodySignals;
+            static double s_bodyLog = 0;
+            if (std::getenv("EASEL_BODY_DEBUG") && nowB - s_bodyLog > 2.0) {
+                s_bodyLog = nowB;
+                std::cout << "[Body] presence " << vs.presence << " body " << vs.bodyX << "," << vs.bodyY
+                          << " size " << vs.bodySize << " hands " << vs.handCount << " motion " << vs.motion;
+                for (int i = 0; i < m_layerStack.count(); i++)
+                    if (m_layerStack[i] && m_layerStack[i]->managedKey.rfind("body:", 0) == 0 && m_layerStack[i]->source)
+                        std::cout << " " << m_layerStack[i]->managedKey << "=" << m_layerStack[i]->source->width() << "x" << m_layerStack[i]->source->height();
+                std::cout << std::endl;
+            }
+            b[BodyPresence] = vs.presence;
+            b[BodyX] = vs.bodyX;            b[BodyY] = vs.bodyY;
+            b[BodySize] = vs.bodySize;
+            b[BodyHeadX] = vs.headX;        b[BodyHeadY] = vs.headY;
+            // a hand seen by the hand tracker wins; else the pose wrist
+            b[BodyLeftHandX]  = vs.handCount >= 1 ? vs.leftHandX : vs.wristLX;
+            b[BodyLeftHandY]  = vs.handCount >= 1 ? 1.0f - vs.leftHandY : vs.wristLY;
+            b[BodyRightHandX] = vs.handCount >= 2 ? vs.rightHandX : vs.wristRX;
+            b[BodyRightHandY] = vs.handCount >= 2 ? 1.0f - vs.rightHandY : vs.wristRY;
+            b[BodyHandsUp] = vs.handsUp;    b[BodyArmSpread] = vs.armSpread;
+            b[BodyMotion] = vs.motion;      b[BodyPinch] = vs.pinch;
+            b[BodyHandCount] = std::min(1.0f, vs.handCount * 0.5f);
+            b[BodySmile] = vs.smile;
+            static const char* keys[kBodySignalCount] = {
+                "body.presence", "body.x", "body.y", "body.size", "body.head.x", "body.head.y",
+                "body.hand.left.x", "body.hand.left.y", "body.hand.right.x", "body.hand.right.y",
+                "body.handsUp", "body.armSpread", "body.motion", "body.pinch", "body.hands", "body.smile" };
+            for (int k = 0; k < kBodySignalCount; k++) m_dataBus.setNum(keys[k], b[k]);
+        }
+    }
     if (m_visionTracker.isRunning()) {
         auto vs = m_visionTracker.signals();
         m_dataBus.setNum("vision.hand.count",      vs.handCount);
@@ -3274,7 +3515,8 @@ void Application::compositeAndWarp() {
         // has nowhere to send its picture — don't composite it
         bool hasOutput = zone.outputDest == OutputDest::NDI || zone.outputDest == OutputDest::Spout ||
                          (zone.outputDest == OutputDest::Fullscreen && zone.outputMonitor >= 0);
-        bool needed = uiShowsAllZones || &zone == active || hasOutput;
+        bool needed = uiShowsAllZones || &zone == active || hasOutput ||
+                      (m_zoneEditor.isOpen() && m_zoneEditor.zoneIndex() == i);
 #ifdef HAS_NDI
         if (i == 0 && m_ndiOutputEnabled) needed = true;
 #endif
@@ -3370,11 +3612,9 @@ void Application::compositeZone(OutputZone& zone) {
         // layerTransform: x scaled by layerAspect/canvasAspect), so solve for
         // the transform that lands the layer where it would sit on the big
         // canvas: total = D * (bigTransform - c). Exact for unrotated layers.
-        glm::vec4 sl; int TW = 0, TH = 0;
-        if (spanSlice(&zone, sl, &TW, &TH) && TW > 0 && TH > 0 && zone.width > 0 && zone.height > 0) {
-            glm::vec2 D(1.0f / sl.z, 1.0f / sl.w);
-            glm::vec2 c(2.0f * sl.x - 1.0f + sl.z, 1.0f - 2.0f * sl.y - sl.w);   // slice centre, NDC (+y up)
-            const float bigAsp  = (float)TW / TH;
+        glm::mat3 Zm; SpanInfo si;
+        if (zone.width > 0 && zone.height > 0 && spanZoneMatrix(&zone, Zm, &si)) {
+            const float bigAsp  = (float)si.texW / std::max(1, si.texH);
             const float zoneAsp = (float)zone.width / zone.height;
             for (auto& L : layers) {
                 if (!L || !layerSpans(L.get())) continue;
@@ -3385,15 +3625,25 @@ void Application::compositeZone(OutputZone& zone) {
                     float la = (float)L->width() / L->height();
                     nBig = la / bigAsp; nZone = la / zoneAsp;
                 }
-                glm::vec2 a = L->anchor, S = L->scale;
-                glm::vec2 t = L->position + a - S * a;                 // big-canvas translation
-                glm::vec2 S2(D.x * S.x * nBig / nZone, D.y * S.y);
-                L->scale    = S2;
-                L->position = D * (t - c) - a + S2 * a;
+                glm::mat3 Nb(1.0f); Nb[0][0] = nBig;
+                glm::mat3 T = Zm * L->getTransformMatrix(bigAsp) * Nb;      // wanted, in this zone's NDC
+                // decompose T * Nz^-1 into the layer's (scale, rotation, position)
+                float l00 = T[0][0] / nZone, l10 = T[0][1] / nZone;          // column 0
+                float l01 = T[1][0],         l11 = T[1][1];                  // column 1
+                glm::vec2 c0(zoneAsp * l00, l10), c1(zoneAsp * l01, l11);
+                float ang = std::atan2(c0.y, c0.x), d1 = glm::length(c0);
+                float d2 = glm::dot(c1, glm::vec2(-std::sin(ang), std::cos(ang)));
+                L->anchor   = glm::vec2(0.0f);
+                L->rotation = glm::degrees(ang);
+                L->flipH    = false;
+                L->flipV    = d2 < 0.0f;
+                L->scale    = glm::vec2(d1 / zoneAsp, std::fabs(d2));
+                L->position = glm::vec2(T[2][0], T[2][1]);
             }
         }
     }
     zone.compositor.setScene(&zone.scene);
+    zone.compositor.setShowFx(showFxFor(layers));
     zone.compositor.composite(layers);
 
     GLuint sourceTex = zone.compositor.resultTexture();
@@ -3927,9 +4177,34 @@ void Application::renderReadbackFBO(OutputZone& zone, Framebuffer& target, int w
     m_passthroughShader.setInt("uMosaicMode", 0);
     m_passthroughShader.setFloat("uFeather", 0.0f);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, zone.warpFBO.textureId());
+    glBindTexture(GL_TEXTURE_2D, zoneOutputTexture(zone));
     m_quad.draw();
     Framebuffer::unbind();
+}
+
+GLuint Application::zoneOutputTexture(OutputZone& zone) {
+    if (!zone.gpuReady || !zone.adv.active()) return zone.warpFBO.textureId();
+    if (zone.adv.renderedFrame != m_compositeFrame || !zone.adv.outFBO.textureId()) {
+        auto layerTex = [this](uint32_t id, GLuint& tex, int& w, int& h) {
+            for (int i = 0; i < m_layerStack.count(); i++) {
+                auto& L = m_layerStack[i];
+                if (L && L->id == id && L->source) {
+                    tex = L->source->textureId();
+                    w = L->source->width();
+                    h = L->source->height();
+                    return tex != 0;
+                }
+            }
+            return false;
+        };
+        m_advOutRenderer.render(zone.adv, zone.warpFBO.textureId(),
+                                zone.warpFBO.width(), zone.warpFBO.height(),
+                                zone.width, zone.height, layerTex);
+        zone.adv.renderedFrame = m_compositeFrame;
+    }
+    GLuint t = zone.adv.outFBO.textureId();
+    return t ? t : zone.warpFBO.textureId();
+
 }
 
 ProjectorOutput* Application::ensureProjector(int monitorIndex) {
@@ -4078,7 +4353,7 @@ void Application::presentOutputs() {
                         zone.height != proj->projectorHeight()) {
                         zone.resize(proj->projectorWidth(), proj->projectorHeight());
                     }
-                    projectorFrames[zone.outputMonitor].push_back(zone.warpFBO.textureId());
+                    projectorFrames[zone.outputMonitor].push_back(zoneOutputTexture(zone));
                 }
             }
         }
@@ -4115,10 +4390,12 @@ void Application::presentOutputs() {
         if (zone.outputDest == OutputDest::Spout) {
             if (!zone.spoutOutput.isActive()) {
                 std::string name = "Easel - " + (zone.spoutStreamName.empty() ? zone.name : zone.spoutStreamName);
-                zone.spoutOutput.create(name, zone.warpFBO.width(), zone.warpFBO.height());
+                zone.spoutOutput.create(name, zone.adv.active() ? zone.width : zone.warpFBO.width(),
+                                         zone.adv.active() ? zone.height : zone.warpFBO.height());
             }
             if (zone.spoutOutput.isActive()) {
-                zone.spoutOutput.send(zone.warpFBO.textureId(), zone.warpFBO.width(), zone.warpFBO.height());
+                zone.spoutOutput.send(zoneOutputTexture(zone), zone.adv.active() ? zone.width : zone.warpFBO.width(),
+                                      zone.adv.active() ? zone.height : zone.warpFBO.height());
             }
         } else {
             if (zone.spoutOutput.isActive()) {
@@ -4985,8 +5262,13 @@ void Application::renderUI() {
             if (!devs.empty()) m_midiManager.openAll();
         }
         auto events = m_midiManager.pollEvents();
+        a8LearnFeed(events);
         // Update normalized CC table for shader-parameter MIDI bindings
         for (const auto& ev : events) {
+            if (ev.type == 1 && ev.number >= 0 && ev.number < 128) {
+                if (ev.value > 0) m_showNoteT[ev.number] = ImGui::GetTime();
+                m_showNoteHeld[ev.number] = ev.value > 0;
+            }
             if (ev.type == 0 && ev.channel >= 0 && ev.channel < 16 &&
                 ev.number >= 0 && ev.number < 128) {
                 m_midiCCValues[ev.channel][ev.number] = ev.value / 127.0f;
@@ -4996,8 +5278,7 @@ void Application::renderUI() {
                 // CC 21-28 only exists as the XL 3's middle knob row, 49-56
                 // only as the classic XL's bottom row. Fixes "row 2 dead,
                 // row 3 drives row 2" whatever the device is called.
-                if (m_midiManager.hasLaunchControl() &&
-                    ((ev.number >= 21 && ev.number <= 28) || (ev.number >= 49 && ev.number <= 56))) {
+                if (false) {   // layout pinned to XL 3 (see lcxlMk3)
                     bool mk3 = ev.number <= 28;
                     if (!m_showLCXLDetected || m_showLCXLMk3 != mk3) {
                         bool changed = (lcxlMk3() != mk3);
@@ -5021,8 +5302,52 @@ void Application::renderUI() {
         // surface drives — press a button, get that shader's controls. Any
         // OTHER button on the surface (the side/transport cluster) means
         // "bind now": auto-map the current target onto the sliders + knobs.
-        if (UIManager::sShowOpen) {
+        if (UIManager::sShowOpen && m_a8LearnStep == -1) {
             for (const auto& ev : events) {
+                // Alias 8 buttons learned as CCs (128 + n)
+                if (showAlias8()) {
+                    int slot = -1;
+                    for (int i = 0; i < 8; i++) {
+                        if (a8BtnHit(kA8BtnRow1[i], ev)) slot = i;
+                        if (a8BtnHit(kA8BtnRow2[i], ev)) slot = i + 8;
+                    }
+                    if (slot >= 0) {
+                        // buttons 1-16 = the screen FX (see show_fx.frag)
+                        showFxPress(slot);
+                        continue;
+                    }
+                    {
+                        int up = -1;
+                        for (int i = 0; i < 8; i++) {
+                            if (a8BtnUp(kA8BtnRow1[i], ev)) up = i;
+                            if (a8BtnUp(kA8BtnRow2[i], ev)) up = i + 8;
+                        }
+                        if (up >= 0) { showFxRelease(up); continue; }
+                    }
+                    // a learned knob/fader on the Alias never triggers XL actions
+                    if (ev.type == 0) continue;
+                }
+                // RESET FX on a learned button (right-click RESET FX, press one)
+                if (m_fxResetLearn && ((ev.type == 0 && ev.value >= 64) || (ev.type == 1 && ev.value > 0))) {
+                    m_fxResetCode = ev.type == 0 ? ev.number : 128 + ev.number;
+                    m_fxResetLearn = false;
+                    easelPrefsSet("fxResetCode", m_fxResetCode);
+                    std::cerr << "[Show] RESET FX learned: " << (ev.type == 0 ? "CC " : "note ") << ev.number << std::endl;
+                    continue;
+                }
+                if (m_fxResetCode >= 0 &&
+                    ((ev.type == 0 && m_fxResetCode < 128 && ev.number == m_fxResetCode) ||
+                     ((ev.type == 1 || ev.type == 2) && m_fxResetCode >= 128 && ev.number == m_fxResetCode - 128))) {
+                    if ((ev.type == 0 && ev.value >= 64) || (ev.type == 1 && ev.value > 0)) showFxReset();
+                    continue;
+                }
+                // XL 3 buttons arrive as CCs: 37-44 top row = FX 1-8,
+                // 45-52 bottom row = FX 9-16 (127 = down, 0 = up).
+                if (ev.type == 0 && ev.number >= 37 && ev.number <= 52) {
+                    int fi = ev.number - 37;
+                    if (ev.value >= 64) showFxPress(fi); else showFxRelease(fi);
+                    continue;
+                }
                 // Shift (CC 63 per the XL3 feature-control spec) = RESET: the
                 // target shader's params go back to their defaults, and the
                 // stored knob positions are forgotten so the reset holds
@@ -5052,28 +5377,28 @@ void Application::renderUI() {
                     if (Layer* t = resolveShowTarget()) autoMapShaderToLCXL(t->source.get());
                     continue;
                 }
+                if ((ev.type == 2 || (ev.type == 1 && ev.value == 0)) && !showAlias8()) {
+                    for (int i = 0; i < 8; i++) {
+                        if (ev.number == kLCXLBtnFocus[i] || ev.number == kMk3BtnRow1[i]) showFxRelease(i);
+                        if (ev.number == kLCXLBtnCtrl[i]  || ev.number == kMk3BtnRow2[i]) showFxRelease(i + 8);
+                    }
+                    continue;
+                }
                 if (ev.type != 1 || ev.value == 0) continue;   // NoteOn only
                 int slot = -1;
                 for (int i = 0; i < 8; i++) {
                     // top button row = slots 1-8, bottom row = 9-16 (both XLs)
-                    if (ev.number == kLCXLBtnFocus[i] || ev.number == kMk3BtnRow1[i]) {
+                    const bool a8 = showAlias8();
+                    if (!a8 && (ev.number == kLCXLBtnFocus[i] || ev.number == kMk3BtnRow1[i])) {
                         slot = i; break;
                     }
-                    if (ev.number == kLCXLBtnCtrl[i] || ev.number == kMk3BtnRow2[i]) {
+                    if (!a8 && (ev.number == kLCXLBtnCtrl[i] || ev.number == kMk3BtnRow2[i])) {
                         slot = i + 8; break;
                     }
                 }
                 if (slot >= 0) {
-                    // button 1 = deck A, 2 = deck B, 3-16 = the extras in order
-                    if (slot < 2) {
-                        deckTakeSurface(slot, true);
-                        std::cerr << "[Show] button " << (slot + 1) << " -> deck " << (slot ? "B" : "A") << std::endl;
-                    } else {
-                        auto ex = showExtraLayers();
-                        int ei = slot - 2;
-                        if (ei < (int)ex.size()) showTakeExtra(ex[ei]);
-                        else std::cerr << "[Show] button " << (slot + 1) << ": no layer there" << std::endl;
-                    }
+                    // buttons 1-16 = the screen FX (see show_fx.frag)
+                    showFxPress(slot);
                 } else if (Layer* t = resolveShowTarget()) {
                     std::cerr << "[Show] bind button (note " << ev.number
                               << ") -> auto-map \"" << t->name << "\"" << std::endl;
@@ -5258,10 +5583,42 @@ void Application::renderUI() {
                     // /easel/ui thumbs refresh — re-render every library preview
                     if (v == "refresh") queueAllThumbs();
                     else queueThumb(msg.strings[1], true);
+                } else if (what == "paste") {
+                    if (v == "import") s_dbgPasteImport = true;   // no refocus: it would close the window
+                    else {
+                        s_dbgPasteOpen = true;
+                        m_ui.setRightDockCollapsed(false);
+                        m_ui.focusSourcesTab(UIManager::SourceTab::Shader);
+                    }
+                } else if (what == "camadd") {
+                    // /easel/ui camadd <index> — same as "+ Add <camera>" (test hook)
+                    refreshCameraDevices(true);
+                    int ci = atoi(v.c_str());
+                    std::cerr << "[camadd] " << m_cameraDevices.size() << " devices" << std::endl;
+                    for (size_t k = 0; k < m_cameraDevices.size(); k++) std::cerr << "  " << k << ": " << m_cameraDevices[k].name << std::endl;
+                    if (ci >= 0 && ci < (int)m_cameraDevices.size()) addWebcam(ci, m_cameraDevices[ci].name);
                 } else if (what == "gallerypick") {
                     // /easel/ui gallerypick <shader path or file> — same routing as a tile click
                     s_dbgGalleryPick = msg.strings[1];
                     UIManager::sGalleryOpen = true;
+                } else if (what == "deckload" && msg.strings.size() >= 3) {
+                    // /easel/ui deckload <a|b> <shader path or file name> — load
+                    // straight onto a deck (no library UI needed)
+                    int di = (v == "b" || v == "1") ? 1 : 0;
+                    std::string want = msg.strings[2], hit, title;
+                    for (const auto& e : libraryEntries()) {
+                        if (e.fullPath == want || e.file == want
+                            || (e.fullPath.size() >= want.size()
+                                && e.fullPath.compare(e.fullPath.size() - want.size(), want.size(), want) == 0)) {
+                            hit = e.fullPath; title = e.title.empty() ? e.file : e.title; break;
+                        }
+                    }
+                    if (hit.empty() && std::filesystem::exists(want)) { hit = want; title = std::filesystem::path(want).stem().string(); }
+                    if (!hit.empty()) {
+                        UIManager::sShowOpen = true; UIManager::sGalleryOpen = false;
+                        deckLoad(di, hit, title);
+                        std::cerr << "[Show] deckload " << (di ? "B" : "A") << " <- " << hit << std::endl;
+                    } else std::cerr << "[Show] deckload: no shader matches " << want << std::endl;
                 } else if (what == "deckpick" && msg.strings.size() >= 3) {
                     s_dbgPickDeck = atoi(v.c_str()) ? 1 : 0;
                     s_dbgPickPath = msg.strings[2];
@@ -5283,6 +5640,8 @@ void Application::renderUI() {
                     else if (v == "camera")     m_ui.focusSourcesTab(UIManager::SourceTab::Cam);
                     else if (v == "screen")     m_ui.focusSourcesTab(UIManager::SourceTab::Win);
                     else if (v == "voice")      m_ui.focusSourcesTab(UIManager::SourceTab::Mic);
+                    else if (v == "mapping") { UIManager::sShowOpen = UIManager::sGalleryOpen = false;
+                                               UIManager::setMode(UIManager::WorkspaceMode::Mapping); }
                 } else if (what == "settings") {
                     UIManager::sSettingsOpen = (v == "1" || v == "true" || v == "on");
                 } else if (what == "timeline") {
@@ -5306,6 +5665,31 @@ void Application::renderUI() {
                         for (auto& c : nm) c = (char)tolower((unsigned char)c);
                         for (auto& c : want) c = (char)tolower((unsigned char)c);
                         if (nm == want) m_deckBlendModes[di] = (BlendMode)i;
+                    }
+                } else if (what == "deckmix") {
+                    // /easel/ui deckmix <mode name> — the BLEND between the decks
+                    std::string want = v;
+                    for (size_t k = 2; k < msg.strings.size(); k++) want += " " + msg.strings[k];
+                    for (auto& c : want) c = (char)tolower((unsigned char)c);
+                    for (int i = 0; i < (int)BlendMode::COUNT; i++) {
+                        std::string nm = blendModeName((BlendMode)i);
+                        for (auto& c : nm) c = (char)tolower((unsigned char)c);
+                        if (nm == want) {
+                            m_deckMixMode = (BlendMode)i;
+                            m_deckBlendModes[0] = m_deckBlendModes[1] = BlendMode::Normal;
+                            std::cerr << "[Show] deck blend: " << blendModeName(m_deckMixMode) << std::endl;
+                        }
+                    }
+                } else if (what == "fx") {
+                    // /easel/ui fx <1-16> — tap a SHOW screen-FX button;
+                    // /easel/ui fx 0 — all FX off
+                    int n = atoi(v.c_str());
+                    if (n == 0) showFxReset();
+                    else if (n >= 1 && n <= 16) {
+                        std::string ph = msg.strings.size() >= 3 ? msg.strings[2] : "";
+                        if (ph == "down") showFxPress(n - 1);
+                        else if (ph == "up") showFxRelease(n - 1);
+                        else { showFxPress(n - 1); showFxRelease(n - 1); }
                     }
                 } else if (what == "secs") {
                     m_deckTransSecs = (float)atof(v.c_str());
@@ -5794,15 +6178,25 @@ void Application::renderUI() {
                 // Network stream field (WHEP for http(s), FFmpeg for srt/rtmp)
                 connectNetworkStream(msg.strings[0]);
 #endif
+            } else if (msg.address == "/easel/body") {
+                // /easel/body <1 start | 0 stop> | /easel/body camera | mask  (adds the picture source)
+                if (!msg.strings.empty()) ensureBodyLayer(msg.strings[0] == "mask" ? 1 : 0);
+                else if ((!msg.ints.empty() && msg.ints[0] == 0)) m_visionTracker.stop();
+                else startBodyTracker();
+            } else if (msg.address == "/easel/span/arrange") {
+                m_spanArrangeOpen = msg.ints.empty() ? !m_spanArrangeOpen : msg.ints[0] != 0;
+                if (m_spanArrangeOpen) { UIManager::sShowOpen = true; if (!m_span.layout) m_span.layout = 1; }
             } else if (msg.address == "/easel/span") {
                 // /easel/span <0 off | 1 side by side | 2 stacked> [reverse 0/1]
-                if (!msg.ints.empty()) m_span.layout = std::clamp(msg.ints[0], 0, 2);
-                else if (!msg.floats.empty()) m_span.layout = std::clamp((int)msg.floats[0], 0, 2);
+                int v = 0;
+                if (!msg.ints.empty()) v = msg.ints[0];
+                else if (!msg.floats.empty()) v = (int)msg.floats[0];
                 else if (!msg.strings.empty()) {
-                    const std::string& v = msg.strings[0];
-                    m_span.layout = (v == "side" || v == "h") ? 1 : (v == "stack" || v == "stacked" || v == "v") ? 2 : 0;
+                    const std::string& t = msg.strings[0];
+                    v = (t == "side" || t == "h") ? 1 : (t == "stack" || t == "stacked" || t == "v") ? 2 : (t == "on") ? 3 : 0;
                 }
-                if (msg.ints.size() >= 2) m_span.reverse = msg.ints[1] != 0;
+                m_span.layout = v ? 1 : 0;
+                if (v == 1 || v == 2) spanPreset(v);
             } else if (msg.address == "/easel/layer/xform" && !msg.ints.empty() && msg.floats.size() >= 2) {
                 // /easel/layer/xform <layerIndex> <x> <y> [scale] — moves the
                 // layer in the ACTIVE zone only (per-zone transforms)
@@ -6471,6 +6865,8 @@ void Application::renderUI() {
                             if (z.ndiStreamName.empty()) z.ndiStreamName = z.name;
                         }
                     }
+                    ImGui::Separator();
+                    if (ImGui::Selectable("Zone Editor (slices & masks)...")) m_zoneEditor.open(zi);
                     ImGui::EndCombo();
                 }
             }
@@ -6502,6 +6898,39 @@ void Application::renderUI() {
     ImGui::PushStyleColor(ImGuiCol_WindowBg, (ImU32)UITokens::kNavSurface);
     ImGui::Begin("        ###Mapping");
     ImGui::PopStyleColor();
+    // PROJECTORS: separate pictures, or ONE canvas across the zones (SPAN),
+    // with ARRANGE to place / size / rotate each projector. (Was in the SHOW
+    // page header; it is a setup choice, so it lives with mapping.)
+    if (flatSection("Projectors")) {
+        const char* opt[3] = { "Separate", "One canvas", "Arrange\xe2\x80\xa6" };
+        const char* tip[3] = { "every projector zone shows the whole picture",
+                               "one picture across the projector zones",
+                               "place, size and rotate each projector on the canvas (like Arrange Displays)" };
+        float gap = ImGui::GetStyle().ItemSpacing.x * 0.5f;
+        float bw = (ImGui::GetContentRegionAvail().x - 2 * gap) / 3.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, ImGui::GetStyle().ItemSpacing.y));
+        for (int i = 0; i < 3; i++) {
+            bool sel = (i == 0 && m_span.layout == 0) || (i == 1 && m_span.layout != 0) || (i == 2 && m_spanArrangeOpen);
+            ImGui::PushStyleColor(ImGuiCol_Button,        sel ? ImVec4(1, 1, 1, 0.92f) : ImVec4(1, 1, 1, 0.06f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(1, 1, 1, 1.0f)  : ImVec4(1, 1, 1, 0.14f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive,  sel ? ImVec4(1, 1, 1, 1.0f)  : ImVec4(1, 1, 1, 0.22f));
+            ImGui::PushStyleColor(ImGuiCol_Text,          sel ? ImVec4(0.05f, 0.05f, 0.06f, 1) : ImVec4(0.84f, 0.86f, 0.90f, 1));
+            if (i) ImGui::SameLine();
+            if (ImGui::Button(opt[i], ImVec2(bw, 0))) {
+                if (i == 0) m_span.layout = 0;
+                else {
+                    bool first = m_span.places.empty();
+                    m_span.layout = 1;
+                    if (i == 2 || first) m_spanArrangeOpen = (i == 2) ? !m_spanArrangeOpen : true;
+                }
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip[i]);
+            ImGui::PopStyleColor(4);
+        }
+        ImGui::PopStyleVar(2);
+        ImGui::Dummy(ImVec2(0, 6));
+    }
     if (flatSection("Masks"))
     {
         // (Edge Blend moved to the bottom of this panel — you only want to
@@ -7647,7 +8076,7 @@ void Application::renderUI() {
             // under "Text" (anything tagged Text in the manifest), the
             // rest under "VFX". Keeps the grid scannable when there are
             // 70+ shaders by separating the two main creative modes.
-            static int s_scSubTab = 0; // 0 = VFX, 1 = Text, 2 = 3D
+            static int s_scSubTab = 0; // 0 = VFX, 1 = Text, 2 = 3D, 3 = New York
             {
                 auto subTabBtn = [&](const char* label, int idx) {
                     bool active = (s_scSubTab == idx);
@@ -7670,6 +8099,8 @@ void Application::renderUI() {
                 subTabBtn("Text", 1);
                 ImGui::SameLine(0, 6);
                 subTabBtn("3D",   2);
+                ImGui::SameLine(0, 6);
+                subTabBtn("New York", 3);
                 // (GALLERY pill removed — the rail's Gallery entry opens it.)
 
                 // Right-aligned "Reload" pill — rescans the shader library
@@ -7723,73 +8154,143 @@ void Application::renderUI() {
                 // added files need this explicit rescan.
                 // (second refresh button removed — "Reload" already does this)
 
-                if (ImGui::Button(importLbl)) {
-                    std::string picked = openFileDialog("Fragment shader\0*.fs;*.frag;*.glsl\0\0");
-                    if (!picked.empty() && m_shaderClaw.isConnected()) {
-                        namespace fs = std::filesystem;
-                        try {
-                            fs::path src(picked);
-                            std::string base = src.filename().string();
-                            std::string ext  = src.extension().string();
-                            // Force .fs extension so manifest + ShaderSource recognise it
-                            if (ext != ".fs") {
-                                base = src.stem().string() + ".fs";
-                            }
-                            fs::path dst = fs::path(m_shaderClaw.shadersDir()) / base;
-                            // Don't clobber — append numeric suffix if collision
-                            int suffix = 1;
-                            while (fs::exists(dst)) {
-                                std::string stem = fs::path(base).stem().string();
-                                dst = fs::path(m_shaderClaw.shadersDir()) /
-                                      (stem + "_" + std::to_string(suffix) + ".fs");
-                                suffix++;
-                            }
-                            fs::copy_file(src, dst);
-
-                            // Append a manifest entry.
-                            fs::path manifestPath =
-                                fs::path(m_shaderClaw.shadersDir()) / "manifest.json";
-                            nlohmann::json manifest = nlohmann::json::array();
-                            if (fs::exists(manifestPath)) {
-                                std::ifstream mf(manifestPath);
-                                if (mf) mf >> manifest;
-                            }
-                            int nextId = 1000;
-                            for (auto& entry : manifest) {
-                                if (entry.contains("id") && entry["id"].is_number())
-                                    nextId = std::max(nextId, entry["id"].get<int>() + 1);
-                            }
-                            std::string title = dst.stem().string();
-                            // Title-case underscores: "my_shader" → "My Shader"
-                            std::string pretty;
-                            bool capNext = true;
-                            for (char c : title) {
-                                if (c == '_' || c == '-') { pretty += ' '; capNext = true; }
-                                else if (capNext) { pretty += (char)toupper(c); capNext = false; }
-                                else pretty += c;
-                            }
-                            nlohmann::json entry;
-                            entry["id"]          = nextId;
-                            entry["title"]       = pretty;
-                            entry["description"] = "Imported shader.";
-                            entry["type"]        = "generator";
-                            entry["categories"]  = nlohmann::json::array({"Imported", "Generator"});
-                            entry["file"]        = dst.filename().string();
-                            manifest.push_back(entry);
-
-                            std::ofstream out(manifestPath);
-                            out << manifest.dump(2, ' ', false,
-                                    nlohmann::json::error_handler_t::replace);
-                            out.close();
-
-                            m_shaderClaw.refreshManifest();
-                            std::cout << "[ShaderClaw] Imported "
-                                      << dst.string() << " (id " << nextId << ")\n";
-                        } catch (const std::exception& e) {
-                            std::cerr << "[ShaderClaw] Import failed: " << e.what() << "\n";
-                        }
+                // "+" = import: paste code (Shadertoy / GLSL Sandbox / ISF /
+                // plain GLSL, converted to ISF) or pick a file.
+                static bool s_pasteOpen = false;
+                if (ImGui::Button(importLbl)) ImGui::OpenPopup("##scImportMenu");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Import a shader: paste code or pick a file");
+                bool importFromFile = false;
+                if (ImGui::BeginPopup("##scImportMenu")) {
+                    if (ImGui::MenuItem("Paste code\xE2\x80\xA6")) s_pasteOpen = true;
+                    if (ImGui::MenuItem("From file\xE2\x80\xA6")) importFromFile = true;
+                    ImGui::EndPopup();
+                }
+                if (importFromFile && m_shaderClaw.isConnected()) {
+                    std::string picked = openFileDialog("Fragment shader\0*.fs;*.frag;*.glsl;*.txt\0\0");
+                    if (!picked.empty()) {
+                        std::ifstream in(picked);
+                        std::stringstream ss; ss << in.rdbuf();
+                        std::string kind, err, outPath;
+                        std::string stem = std::filesystem::path(picked).stem().string();
+                        std::string code = normalizeShaderCode(ss.str(), stem, kind);
+                        if (importShaderToLibrary(stem, code, outPath, err))
+                            std::cout << "[ShaderClaw] Imported " << outPath << " (" << kind << ")\n";
+                        else
+                            std::cerr << "[ShaderClaw] Import failed: " << err << "\n";
                     }
                 }
+
+                // ── Paste-code window ──
+                static char s_pasteName[128] = "";
+                static std::vector<char> s_pasteCode(512 * 1024, 0);
+                static std::string s_pasteKind, s_pasteErr;
+                auto looksLikeShader = [](const std::string& t) {
+                    return t.find("void main") != std::string::npos || t.find("mainImage") != std::string::npos ||
+                           t.find("/*{") != std::string::npos || t.find("gl_FragColor") != std::string::npos ||
+                           t.find("gl_FragCoord") != std::string::npos;
+                };
+                auto refreshKind = [&]() {
+                    std::string k;
+                    if (s_pasteCode[0]) normalizeShaderCode(s_pasteCode.data(), "", k);
+                    s_pasteKind = k;
+                };
+                auto fillFromClipboard = [&]() {
+                    const char* clip = ImGui::GetClipboardText();
+                    if (clip && *clip) {
+                        snprintf(s_pasteCode.data(), s_pasteCode.size(), "%s", clip);
+                        refreshKind();
+                    }
+                };
+                if (s_dbgPasteOpen) { s_dbgPasteOpen = false; s_pasteOpen = true; }
+                if (s_pasteOpen) {
+                    s_pasteOpen = false;
+                    s_pasteErr.clear();
+                    const char* clip = ImGui::GetClipboardText();
+                    if (clip && looksLikeShader(clip)) fillFromClipboard();
+                    refreshKind();
+                    ImGui::OpenPopup("Paste shader###scPaste");
+                }
+                ImGuiViewport* pvp = ImGui::GetMainViewport();
+                ImGui::SetNextWindowPos(ImVec2(pvp->Pos.x + pvp->Size.x * 0.5f, pvp->Pos.y + pvp->Size.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+                ImGui::SetNextWindowSize(ImVec2(std::min(860.0f, pvp->Size.x * 0.9f), std::min(640.0f, pvp->Size.y * 0.85f)), ImGuiCond_Appearing);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+                bool pasteWinOpen = true;
+                if (ImGui::BeginPopupModal("Paste shader###scPaste", &pasteWinOpen, ImGuiWindowFlags_NoSavedSettings)) {
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.62f, 0.68f, 1));
+                    ImGui::TextWrapped("Paste ISF, Shadertoy (mainImage) or GLSL Sandbox code. It's converted, checked, saved to your library and put on screen.");
+                    ImGui::PopStyleColor();
+                    ImGui::Dummy(ImVec2(0, 4));
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##pasteName", "Name (e.g. Neon Tunnel)", s_pasteName, sizeof(s_pasteName));
+                    float footer = ImGui::GetFrameHeightWithSpacing() * 2.2f + (s_pasteErr.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing() * 4.0f);
+                    if (ImGui::InputTextMultiline("##pasteCode", s_pasteCode.data(), s_pasteCode.size(),
+                                                  ImVec2(-1, -footer), ImGuiInputTextFlags_AllowTabInput)) {
+                        refreshKind();
+                        s_pasteErr.clear();
+                    }
+                    if (!s_pasteErr.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.62f, 0.50f, 1));
+                        ImGui::BeginChild("##pasteErr", ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * 3.6f));
+                        ImGui::TextWrapped("%s", s_pasteErr.c_str());
+                        ImGui::EndChild();
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.62f, 0.68f, 1));
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("%s", s_pasteKind.empty() ? "Paste code above (\xE2\x8C\x98V)"
+                                                         : ("Detected: " + s_pasteKind).c_str());
+                    ImGui::PopStyleColor();
+                    float bw = 120.0f, gap = ImGui::GetStyle().ItemSpacing.x;
+                    float clipW = ImGui::CalcTextSize("Paste from clipboard").x + ImGui::GetStyle().FramePadding.x * 2;
+                    ImGui::SameLine(ImGui::GetContentRegionMax().x - (clipW + bw * 2 + gap * 2));
+                    if (ImGui::Button("Paste from clipboard")) { fillFromClipboard(); s_pasteErr.clear(); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(bw, 0))) ImGui::CloseCurrentPopup();
+                    ImGui::SameLine();
+                    bool canImport = s_pasteCode[0] != 0 && m_shaderClaw.isConnected();
+                    ImGui::BeginDisabled(!canImport);
+                    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.96f, 0.96f, 0.97f, 1));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 1));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.85f, 0.85f, 0.87f, 1));
+                    ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.06f, 0.06f, 0.07f, 1));
+                    bool doImport = ImGui::Button("Import", ImVec2(bw, 0));
+                    if (s_dbgPasteImport && canImport) { s_dbgPasteImport = false; doImport = true; }
+                    ImGui::PopStyleColor(4);
+                    ImGui::EndDisabled();
+                    if (doImport) {
+                        std::string name = s_pasteName[0] ? std::string(s_pasteName) : std::string("Pasted Shader");
+                        std::string kind;
+                        std::string code = normalizeShaderCode(s_pasteCode.data(), name, kind);
+                        // Compile it before it touches the library.
+                        auto probe = std::make_shared<ShaderSource>();
+                        probe->setResolution(320, 180);
+                        if (!probe->loadFromCode(code)) {
+                            // Line numbers refer to the converted source, not the
+                            // pasted text, so drop the "ERROR: 0:134:" prefix.
+                            s_pasteErr = std::regex_replace(probe->lastError(), std::regex(R"((ERROR|WARNING): \d+:\d+: )"), "");
+                            while (!s_pasteErr.empty() && (s_pasteErr.back() == '\n' || s_pasteErr.back() == ' ')) s_pasteErr.pop_back();
+                            if (s_pasteErr.empty()) s_pasteErr = "The shader didn't compile.";
+                            else s_pasteErr = "Didn't compile:\n" + s_pasteErr;
+                        } else {
+                            std::string outPath, err;
+                            if (importShaderToLibrary(name, code, outPath, err)) {
+                                std::cout << "[ShaderClaw] Imported pasted " << kind << " shader -> " << outPath << "\n";
+                                addShaderRouted(outPath);
+                                s_pasteName[0] = 0;
+                                s_pasteCode[0] = 0;
+                                s_pasteKind.clear();
+                                ImGui::CloseCurrentPopup();
+                            } else {
+                                s_pasteErr = "Couldn't save: " + err;
+                            }
+                        }
+                    }
+                    ImGui::PopStyleVar();
+                    ImGui::EndPopup();
+                }
+                ImGui::PopStyleVar(2);
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor(4);
 
@@ -7908,13 +8409,17 @@ void Application::renderUI() {
                 const auto& sh = shaders[i];
                 bool isText = false;
                 bool is3D   = false;
+                bool isNY   = false;
                 for (const auto& c : sh.categories) {
                     if (c == "Text") isText = true;
                     if (c == "3D")   is3D   = true;
+                    if (c == "Shades of New York" || c == "City" || c == "New York") isNY = true;
                 }
                 if (!isText && sh.file.rfind("text_", 0) == 0) isText = true;
+                if (!isNY && (sh.file.rfind("ny_", 0) == 0 || sh.file.rfind("nyc", 0) == 0)) isNY = true;
                 bool keep;
-                if      (s_scSubTab == 1) keep = isText;
+                if      (s_scSubTab == 3) keep = isNY;
+                else if (s_scSubTab == 1) keep = isText;
                 else if (s_scSubTab == 2) keep = is3D;
                 else                       keep = !isText && !is3D; // VFX = neither
                 if (keep) visibleIdx.push_back(i);
@@ -9345,6 +9850,42 @@ void Application::renderUI() {
             modeBtn("Pose", m_visionTracker.poseEnabled(),
                     [&](bool v){ m_visionTracker.setPoseEnabled(v); });
 
+            // which camera the tracker watches + selfie mirror
+            ImGui::Dummy(ImVec2(0, 4));
+            {
+                refreshCameraDevices();
+                std::string curDev = m_visionTracker.deviceName();
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::BeginCombo("##bodyCam", curDev.empty() ? "Camera: system default" : ("Camera: " + curDev).c_str())) {
+                    if (ImGui::Selectable("System default", curDev.empty())) restartBodyTracker("");
+                    for (auto& cd : m_cameraDevices)
+                        if (ImGui::Selectable(cd.name.c_str(), curDev == cd.name)) restartBodyTracker(cd.name);
+                    ImGui::EndCombo();
+                }
+                bool mir = m_visionTracker.mirror();
+                if (ImGui::Checkbox("Mirror (people see themselves)", &mir)) m_visionTracker.setMirror(mir);
+                bool hasCamL = false, hasMaskL = false;
+                for (int i = 0; i < m_layerStack.count(); i++) {
+                    if (!m_layerStack[i]) continue;
+                    hasCamL  |= m_layerStack[i]->managedKey == "body:camera";
+                    hasMaskL |= m_layerStack[i]->managedKey == "body:mask";
+                }
+                if (!hasCamL && ImGui::Button("+ Camera picture", ImVec2(-1, 0))) ensureBodyLayer(0);
+                if (!hasMaskL && ImGui::Button("+ Body silhouette", ImVec2(-1, 0))) ensureBodyLayer(1);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("a picture source shaders can use as a texture (white = person)");
+            }
+            if (g_bodyLive) {
+                ImGui::Dummy(ImVec2(0, 6));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.643f, 0.643f, 0.643f, 1));
+                ImGui::TextUnformatted("Body (bind any knob: dot \xe2\x80\xba BODY)");
+                ImGui::PopStyleColor();
+                for (int k = 0; k < kBodySignalCount; k++) {
+                    ImGui::Text("%-13s", kBodySignals[k].name);
+                    ImGui::SameLine(140);
+                    ImGui::ProgressBar(std::clamp(g_bodySignals[k], 0.0f, 1.0f), ImVec2(-1, 12), "");
+                }
+            }
+
             // Live Signals readout — the values being pushed to DataBus.
             ImGui::Dummy(ImVec2(0, 8));
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.643f, 0.643f, 0.643f, 1));
@@ -10654,6 +11195,7 @@ void Application::renderUI() {
     // rotating shader playlist regardless of whether the gallery is open.
     renderShaderGallery();
     renderShowPanel();
+    renderSpanArranger();
 
     // Overlay inspector tab icons (Properties/Mapping/Audio/MIDI) after all
     // panels have rendered so the icon painting lands on top of ImGui's
@@ -10682,6 +11224,46 @@ void Application::renderUI() {
     // doesn't depend on which dock tab is active.
     renderPushFurtherPanel();
     renderSettingsWindow();
+    renderZoneEditor();
+}
+
+// Zone Editor (Dane's Advanced Output): Zone menu -> "Zone Editor..." or the
+// zone card's "Zone Editor..." button.
+void Application::renderZoneEditor() {
+    if (!m_zoneEditor.isOpen()) return;
+    if (m_zoneEditor.zoneIndex() < 0 || m_zoneEditor.zoneIndex() >= (int)m_zones.size()) {
+        m_zoneEditor.close();
+        return;
+    }
+    if (!m_zoneEditor.host.addOutput) {
+        m_zoneEditor.host.addOutput = [this]() {
+            addZone();
+            m_zones.back()->adv.ensureDefault();   // one slice showing the full composition
+            return (int)m_zones.size() - 1;
+        };
+        m_zoneEditor.host.removeOutput = [this](int i) { removeZone(i); };
+        m_zoneEditor.host.displays = []() {
+            auto mons = ProjectorOutput::enumerateMonitors();
+            std::vector<std::string> keys;
+            for (int i = 0; i < (int)mons.size(); i++) keys.push_back(ProjectorOutput::monitorKey(mons, i));
+            return keys;
+        };
+        m_zoneEditor.host.sendToDisplay = [this](int zi, const std::string& key) {
+            if (zi < 0 || zi >= (int)m_zones.size()) return;
+            auto mons = ProjectorOutput::enumerateMonitors();
+            const int mi = ProjectorOutput::findMonitorByKey(mons, key);
+            if (mi < 0) return;
+            auto& z = *m_zones[zi];
+            z.outputDest = OutputDest::Fullscreen;
+            z.outputMonitor = mi;
+            z.outputMonitorName = ProjectorOutput::monitorKey(mons, mi);
+        };
+    }
+    ZoneEditor::LayerList layers;
+    for (int i = 0; i < m_layerStack.count(); i++)
+        if (m_layerStack[i]) layers.push_back({m_layerStack[i]->id, m_layerStack[i]->name});
+    m_zoneEditor.inputLabel = "COMPOSITION";
+    m_zoneEditor.render(m_zones, [this](OutputZone& z) { return zoneOutputTexture(z); }, layers);
 }
 
 
@@ -12941,8 +13523,11 @@ void Application::renderCanvasKnobBank() {
     static const int kFaderCC_XL[Application::kFaderBankCount]  = { 77, 78, 79, 80, 81, 82, 83, 84 };
     static const int kFaderCC_XL3[Application::kFaderBankCount] = { 5, 6, 7, 8, 9, 10, 11, 12 };
     const bool isXL3 = lcxlMk3();
-    const int* kKnobCC  = isXL3 ? kKnobCC_XL3  : kKnobCC_XL;
-    const int* kFaderCC = isXL3 ? kFaderCC_XL3 : kFaderCC_XL;
+    int kKnobCC_A8[Application::kKnobBankCount];
+    for (int i = 0; i < 8; i++) { kKnobCC_A8[i] = kA8KnobA[i]; kKnobCC_A8[8 + i] = kA8KnobB[i]; kKnobCC_A8[16 + i] = -1; }
+    const bool isA8 = showAlias8();
+    const int* kKnobCC  = isA8 ? kKnobCC_A8 : isXL3 ? kKnobCC_XL3  : kKnobCC_XL;
+    const int* kFaderCC = isA8 ? kA8Fader   : isXL3 ? kFaderCC_XL3 : kFaderCC_XL;
     static const char* kTargetNames[] = {
         "Layer Opacity", "Layer Visible", "Layer Pos X", "Layer Pos Y",
         "Layer Scale", "Layer Rotation", "Scene Recall", "BPM Set", "BPM Tap"
@@ -12974,7 +13559,7 @@ void Application::renderCanvasKnobBank() {
             float cellY = rowStart.y + row * rowH;
 
             ImGui::SetCursorScreenPos(ImVec2(cellX + (knobPitch - knobSz) * 0.5f, cellY));
-            float live = m_midiManager.getCCValue(-1, kKnobCC[idx]);
+            float live = m_midiManager.getCCValue(surfCh(kKnobCC[idx]), surfCC(kKnobCC[idx]));
             bool  midiBound = (live >= 0.0f);
             if (midiBound) m_knobValue[idx] = live;
             char idbuf[16]; snprintf(idbuf, sizeof(idbuf), "cknob%d", idx);
@@ -13111,7 +13696,7 @@ void Application::renderCanvasKnobBank() {
         for (int col = 0; col < cols; col++) {
             float cellX = rowStart.x + col * knobPitch;
             ImGui::SetCursorScreenPos(ImVec2(cellX + (knobPitch - faderW) * 0.5f, faderY));
-            float live = m_midiManager.getCCValue(-1, kFaderCC[col]);
+            float live = m_midiManager.getCCValue(surfCh(kFaderCC[col]), surfCC(kFaderCC[col]));
             bool  midiBound = (live >= 0.0f);
             if (midiBound) m_faderValue[col] = live;
             char idbuf[16]; snprintf(idbuf, sizeof(idbuf), "cfader%d", col);
@@ -13312,14 +13897,14 @@ void Application::renderShowDeck(float width, float height, GLuint programTex,
     // further down when the widgets themselves are drawn.
     static const int kDeckFaderCC_XL[8]  = { 77, 78, 79, 80, 81, 82, 83, 84 };
     static const int kDeckFaderCC_XL3[8] = { 5, 6, 7, 8, 9, 10, 11, 12 };   // Launch Control XL 3
-    const int* kDeckFaderCC = lcxlMk3() ? kDeckFaderCC_XL3 : kDeckFaderCC_XL;
+    const int* kDeckFaderCC = showAlias8() ? kA8Fader : lcxlMk3() ? kDeckFaderCC_XL3 : kDeckFaderCC_XL;
     bool deckFaderMidiBound[8] = {};
     {
-        float live = m_midiManager.getCCValue(-1, kDeckFaderCC[0]);
+        float live = m_midiManager.getCCValue(surfCh(kDeckFaderCC[0]), surfCC(kDeckFaderCC[0]));
         deckFaderMidiBound[0] = (live >= 0.0f);
         if (deckFaderMidiBound[0]) m_deckCrossfade = live;
         for (int i = 0; i < kDeckSliderCount; i++) {
-            live = m_midiManager.getCCValue(-1, kDeckFaderCC[i + 1]);
+            live = m_midiManager.getCCValue(surfCh(kDeckFaderCC[i + 1]), surfCC(kDeckFaderCC[i + 1]));
             deckFaderMidiBound[i + 1] = (live >= 0.0f);
             if (deckFaderMidiBound[i + 1]) m_deckSlider[i] = live;
         }
@@ -14423,7 +15008,9 @@ void Application::renderShowDeck(float width, float height, GLuint programTex,
         21, 22, 23, 24, 25, 26, 27, 28,
         29, 30, 31, 32, 33, 34, 35, 36,
     };
-    const int* kShowKnobCC = lcxlMk3() ? kShowKnobCC_XL3 : kShowKnobCC_XL;
+    int kShowKnobCC_A8[24];                     // Livid Alias 8: 2 knob rows, row 3 absent
+    for (int i = 0; i < 8; i++) { kShowKnobCC_A8[i] = kA8KnobA[i]; kShowKnobCC_A8[8 + i] = kA8KnobB[i]; kShowKnobCC_A8[16 + i] = -1; }
+    const int* kShowKnobCC = showAlias8() ? kShowKnobCC_A8 : lcxlMk3() ? kShowKnobCC_XL3 : kShowKnobCC_XL;
     // extraGapAfterLocalCol: local column index (0-2, -1 = disabled) after
     // which an extra half-margin gap is inserted — used to widen the gap
     // between screen columns 5 and 6 (A's local columns 0 and 1) by 50%,
@@ -14443,7 +15030,7 @@ void Application::renderShowDeck(float width, float height, GLuint programTex,
                 int defaultCC = kShowKnobCC[r * 8 + physColBase + c];
                 int cc = (ccOverride[idx] >= 0) ? ccOverride[idx] : defaultCC;
                 bool learningThis = (m_deckKnobLearnSide == side && m_deckKnobLearnIdx == idx);
-                float live = m_midiManager.getCCValue(-1, cc);
+                float live = m_midiManager.getCCValue(surfCh(cc), surfCC(cc));
                 bool midiBound = (live >= 0.0f) && !learningThis;
                 if (midiBound) values[idx] = live;
 
@@ -18566,6 +19153,10 @@ void Application::renderNavBarPrefix() {
             if (m_zones.size() > 1 && ImGui::MenuItem("Remove Active Zone")) {
                 removeZone(m_activeZone);
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Zone Editor...", nullptr, m_zoneEditor.isOpen())) {
+                if (m_zoneEditor.isOpen()) m_zoneEditor.close(); else m_zoneEditor.open(m_activeZone);
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Window")) {
@@ -19825,6 +20416,44 @@ void Application::tickThumbJobs() {
     m_thumbJob.reset();
 }
 
+void Application::startBodyTracker() {
+#ifdef __APPLE__
+    m_visionTracker.setPoseEnabled(true);
+    m_visionTracker.setHandEnabled(true);
+    if (!m_visionTracker.isRunning()) m_visionTracker.start();
+#endif
+}
+
+void Application::restartBodyTracker(const std::string& deviceName) {
+#ifdef __APPLE__
+    m_visionTracker.setDeviceName(deviceName);
+    if (m_visionTracker.isRunning()) m_visionTracker.stop();
+    startBodyTracker();
+#else
+    (void)deviceName;
+#endif
+}
+
+Layer* Application::ensureBodyLayer(int kind) {
+#ifdef __APPLE__
+    const char* key = kind == 0 ? "body:camera" : "body:mask";
+    for (int i = 0; i < m_layerStack.count(); i++)
+        if (m_layerStack[i] && m_layerStack[i]->managedKey == key) { startBodyTracker(); return m_layerStack[i].get(); }
+    auto layer = std::make_shared<Layer>();
+    layer->id = m_nextLayerId++;
+    layer->source = std::make_shared<BodySource>(&m_visionTracker, kind == 0 ? BodySource::Kind::Camera : BodySource::Kind::Mask);
+    layer->name = kind == 0 ? "Body Camera" : "Body Silhouette";
+    layer->managedKey = key;   // a texture source: not drawn into show-all zones
+    m_layerStack.addLayer(layer);
+    if (kind == 0) m_visionTracker.setCameraFrames(true); else m_visionTracker.setSegmentEnabled(true);
+    startBodyTracker();
+    return layer.get();
+#else
+    (void)kind;
+    return nullptr;
+#endif
+}
+
 void Application::removeManagedLayer(const std::string& slot) {
     if (slot.empty()) return;
     for (int i = m_layerStack.count() - 1; i >= 0; i--) {
@@ -20951,8 +21580,12 @@ void Application::saveProject(const std::string& path) {
         mappingsJson.push_back(mj);
     }
     j["mappings"] = mappingsJson;
-    j["span"] = { {"layout", m_span.layout}, {"reverse", m_span.reverse},
-                  {"members", std::vector<std::string>(m_span.members.begin(), m_span.members.end())} };
+    {
+        json pl = json::object();
+        for (auto& [k, p] : m_span.places) pl[k] = { p.cx, p.cy, p.w, p.rot };
+        j["span"] = { {"layout", m_span.layout}, {"places", pl},
+                      {"members", std::vector<std::string>(m_span.members.begin(), m_span.members.end())} };
+    }
 
     // Save zones
     json zonesJson = json::array();
@@ -20973,6 +21606,8 @@ void Application::saveProject(const std::string& path) {
         zj["outputDest"] = (int)z.outputDest;
         zj["outputMonitor"] = z.outputMonitor;
         zj["outputMonitorName"] = z.outputMonitorName;
+        if (z.adv.enabled || !z.adv.slices.empty() || !z.adv.masks.empty())
+            zj["advancedOutput"] = z.adv.toJson();
         zj["ndiStreamName"] = z.ndiStreamName;
         zj["rawNdiName"] = z.rawNdiName;
 
@@ -21274,7 +21909,7 @@ void Application::saveProject(const std::string& path) {
                         abj["rangeMin"] = ab.rangeMin; abj["rangeMax"] = ab.rangeMax;
                         abj["smoothing"] = ab.smoothing;
                         if (ab.character != 0.0f) abj["character"] = ab.character;
-                        if (ab.signal == AudioSignal::MidiCC) { abj["midiCC"] = ab.midiCC; abj["midiChannel"] = ab.midiChannel; }
+                        if (ab.signal == AudioSignal::MidiCC || ab.signal == AudioSignal::Body) { abj["midiCC"] = ab.midiCC; abj["midiChannel"] = ab.midiChannel; }
                         abJson.push_back(abj);
                     }
                     if (!abJson.empty()) layerJson["audioBindings"] = abJson;
@@ -21441,6 +22076,7 @@ void Application::resetToEmptyProject() {
 }
 
 void Application::loadProject(const std::string& path) {
+    m_zoneEditor.close();
     snprintf(UIManager::sProjectLabel, sizeof(UIManager::sProjectLabel), "%s",
              std::filesystem::path(path).stem().string().c_str());
     std::ifstream file(path);
@@ -21634,8 +22270,11 @@ void Application::loadProjectBody(const json& j) {
 
     m_span = {};
     if (j.contains("span") && j["span"].is_object()) {
-        m_span.layout  = std::clamp(j["span"].value("layout", 0), 0, 2);
-        m_span.reverse = j["span"].value("reverse", false);
+        m_span.layout  = j["span"].value("layout", 0) ? 1 : 0;
+        if (j["span"].contains("places") && j["span"]["places"].is_object())
+            for (auto& [k, v] : j["span"]["places"].items())
+                if (v.is_array() && v.size() >= 4)
+                    m_span.places[k] = SpanPlace{ v[0].get<float>(), v[1].get<float>(), v[2].get<float>(), v[3].get<float>() };
         if (j["span"].contains("members") && j["span"]["members"].is_array())
             for (const auto& k : j["span"]["members"]) if (k.is_string()) m_span.members.insert(k.get<std::string>());
     }
@@ -21683,6 +22322,7 @@ void Application::loadProjectBody(const json& j) {
             z->outputDest = (OutputDest)zj.value("outputDest", 0);
             z->outputMonitor = zj.value("outputMonitor", -1);
             z->outputMonitorName = zj.value("outputMonitorName", std::string(""));
+            if (zj.contains("advancedOutput")) z->adv.fromJson(zj["advancedOutput"]);
             z->ndiStreamName = zj.value("ndiStreamName", std::string(""));
             z->rawNdiName = zj.value("rawNdiName", false);
 
@@ -21983,8 +22623,8 @@ void Application::loadProjectBody(const json& j) {
                 auto src = std::make_shared<FluidSource3D>();
                 if (layerJson.contains("fluid3dConfig")) {
                     const auto& fc = layerJson["fluid3dConfig"];
-                    for (const auto& d : src->params())
-                        if (fc.contains(d.id) && fc[d.id].is_number()) *d.ptr = fc[d.id].get<float>();
+                    for (const auto& d : src->params())   // clamped: a saved knob extreme can't wreck the scene
+                        if (fc.contains(d.id) && fc[d.id].is_number()) *d.ptr = std::max(d.lo, std::min(d.hi, fc[d.id].get<float>()));
                     for (const auto& c : src->colors())
                         if (fc.contains(c.id) && fc[c.id].is_array() && fc[c.id].size() == 3)
                             for (int i = 0; i < 3; i++) c.rgb[i] = fc[c.id][i].get<float>();
@@ -22872,7 +23512,7 @@ std::vector<Application::ShowParam> Application::showParamsFor(ContentSource* sr
     if (auto* ss = dynamic_cast<ShaderSource*>(src)) {
         for (const auto& in : ss->inputs()) {
             if (in.type != "float" && in.type != "long") continue;
-            if (in.name == "kitTexMode" || in.name == "kitTexFit") continue;   // combos in the TEXTURE row
+            if (in.name == "kitTexMode" || in.name == "kitTexFit" || in.name == "kitTexDrive") continue;   // combos in the TEXTURE row
             float cur = std::holds_alternative<float>(in.value)
                       ? std::get<float>(in.value) : in.minVal;
             out.push_back({in.name, in.label.empty() ? in.name : in.label,
@@ -22939,6 +23579,11 @@ std::vector<Layer*> Application::showShaderSlots() {
 // First call sniffs the connected device names — a "LCXL3" anywhere means
 // the Mk3 map; the classic factory template otherwise.
 bool Application::lcxlMk3() {
+    // Lu runs ONE controller: the Launch Control XL 3. The layout is pinned
+    // to it — no guessing from device names or traffic (a button on CC 50
+    // used to flip the whole surface to the classic map).
+    m_showLCXLMk3 = true;
+    return true;
     if (m_showLCXLDetected) return m_showLCXLMk3;   // settled by hand or by traffic
     bool mk3 = m_midiManager.isLaunchControlXL3();
     if (mk3 != m_showLCXLMk3)
@@ -22950,6 +23595,8 @@ bool Application::lcxlMk3() {
 const int* Application::lcxlBank(int idx) {
     static const int* kClassic[4] = {kLCXLFader, kLCXLKnobA, kLCXLKnobB, kLCXLKnobC};
     static const int* kMk3[4]     = {kMk3Fader,  kMk3KnobA,  kMk3KnobB,  kMk3KnobC};
+    static const int* kAlias[4]   = {kA8Fader,   kA8KnobA,   kA8KnobB,   kA8None};
+    if (showAlias8()) return kAlias[idx & 3];
     return (lcxlMk3() ? kMk3 : kClassic)[idx & 3];
 }
 
@@ -23088,6 +23735,24 @@ void Application::autoMapShaderToLCXL(ContentSource* src) {
         Role r = roleOf(*p);
         if (r != kSkip) byRole[r].push_back(p);
     }
+    // Top-left knob = SPEED, always: the shader's own speed control if it has
+    // one, else the host clock (motionClock). Pulled from any role.
+    {
+        auto isSpeed = [&](const ShowParam* p) {
+            std::string n = lower(p->name + " " + p->label);
+            return n.find("speed") != std::string::npos;
+        };
+        const ShowParam* pick = nullptr;
+        for (int pass = 0; pass < 2 && !pick; pass++)
+            for (auto& list : byRole)
+                for (const ShowParam* p : list)
+                    if (!pick && (pass == 0 ? (isSpeed(p) && !isKit(p->name)) : (isSpeed(p) || p->name == "motionClock")))
+                        pick = p;
+        if (pick) {
+            for (auto& list : byRole) list.erase(std::remove(list.begin(), list.end(), pick), list.end());
+            byRole[kMotion].insert(byRole[kMotion].begin(), pick);
+        }
+    }
 
     // banks: 0-2 = knob rows top to bottom, 3 = faders. The crossfader's CC
     // stays out of every page.
@@ -23098,7 +23763,7 @@ void Application::autoMapShaderToLCXL(ContentSource* src) {
         std::vector<Slot> page;
         for (int bi = 0; bi < 4; bi++)
             for (int ki = 0; ki < 8; ki++)
-                if (banks[bi][ki] != xfCC) page.push_back({banks[bi][ki], nullptr});
+                if (banks[bi][ki] >= 0 && banks[bi][ki] != xfCC) page.push_back({banks[bi][ki], nullptr});
         return page;
     };
     std::vector<std::vector<Slot>> pages;
@@ -23146,8 +23811,8 @@ void Application::autoMapShaderToLCXL(ContentSource* src) {
         if (!sl.p) continue;
         AudioBinding& b = bmap[sl.p->name];
         b.signal      = AudioSignal::MidiCC;
-        b.midiCC      = sl.cc;
-        b.midiChannel = -1;                 // any channel: every template works
+        b.midiCC      = surfCC(sl.cc);
+        b.midiChannel = surfCh(sl.cc);      // XLs: any channel; Alias 8: its learned channel
         b.rangeMin    = sl.p->lo;
         b.rangeMax    = sl.p->hi;
         b.rampTime    = 0.0f;               // a hand on a knob wants NOW
@@ -23596,6 +24261,86 @@ void Application::deckGo() {
     if (in) { in->betweenRowActive = false; }
 }
 
+const char* const kShowFxName[16] = {
+    "GHOST", "REFRACT", "MIRROR", "SHADOW", "LUMA KEY", "ECHO", "HUE WEAVE", "LASERS",
+    "MELT", "SWIRL", "VHS", "GLITCH", "CRT", "PRISM", "GRAIN", "FEEDBACK"};
+
+// RESET: every screen FX off at once (pad, OSC fx 0, or the learned button)
+void Application::showFxReset() {
+    for (int i = 0; i < 16; i++) {
+        m_showFxOn[i] = false; m_showFxHeld[i] = false; m_showFxLv[i] = 0.0f;
+        m_showFxGain[i] = 1.0f; m_showFxGainTarget[i] = 1.0f; m_showFxPressT[i] = 0.0;
+    }
+    std::cerr << "[Show] FX reset" << std::endl;
+}
+
+// Pads, not switches: press = the effect hits at once; hold = it stays and
+// builds (gain 1 -> 3 over ~2 s); release = it lets go (fast fade). A quick
+// tap is a short hit that dies away on its own — nothing latches.
+void Application::showFxPress(int i) {
+    if (i < 0 || i >= 16 || m_showFxHeld[i]) return;
+    m_showFxHeld[i] = true;
+    m_showFxOn[i] = true;
+    m_showFxPressT[i] = glfwGetTime();
+    m_showFxGainTarget[i] = 1.0f;
+    m_showFxLv[i] = std::max(m_showFxLv[i], 0.85f);   // the hit lands now
+    std::cerr << "[Show] FX " << (i + 1) << " " << kShowFxName[i] << " down" << std::endl;
+}
+
+void Application::showFxRelease(int i) {
+    if (i < 0 || i >= 16 || !m_showFxHeld[i]) return;
+    m_showFxHeld[i] = false;
+    m_showFxOn[i] = false;
+    std::cerr << "[Show] FX " << (i + 1) << " " << kShowFxName[i] << " up (held "
+              << (glfwGetTime() - m_showFxPressT[i]) << " s, x" << m_showFxGain[i] << ")" << std::endl;
+}
+
+void Application::showFxTick(float dt) {
+    dt = std::max(0.0f, std::min(dt, 0.1f));
+    const double now = glfwGetTime();
+    for (int i = 0; i < 16; i++) {
+        if (m_showFxHeld[i]) {
+            double held = now - m_showFxPressT[i];
+            if (held > 0.3)
+                m_showFxGainTarget[i] = 1.0f + (float)std::min(1.0, (held - 0.3) / 2.0) * 2.0f;
+        }
+        float target = m_showFxOn[i] ? 1.0f : 0.0f;
+        // instant attack, ~0.45 s release: a tap reads as a hit, a hold as a hold
+        float rate = m_showFxOn[i] ? 1.0f / 0.05f : 1.0f / 0.45f;
+        float& v = m_showFxLv[i];
+        v = v < target ? std::min(target, v + rate * dt) : std::max(target, v - rate * dt);
+        float& g = m_showFxGain[i];
+        float gt = m_showFxOn[i] ? m_showFxGainTarget[i] : g;   // fading out keeps its strength
+        g += (gt - g) * std::min(1.0f, dt * 6.0f);
+        if (!m_showFxOn[i] && v <= 0.0f) { g = 1.0f; m_showFxGainTarget[i] = 1.0f; }
+    }
+}
+
+CompositeEngine::ShowFx Application::showFxFor(const std::vector<std::shared_ptr<Layer>>& layers) {
+    CompositeEngine::ShowFx fx;
+    bool any = false;
+    for (int i = 0; i < 16; i++) {
+        float u = m_showFxLv[i];
+        fx.level[i] = u * u * (3.0f - 2.0f * u) * m_showFxGain[i];   // 0..3
+        any = any || u > 0.001f;
+    }
+    fx.amount = m_showFxAmount;
+    if (!any) return fx;
+    // Only the zone the decks play in gets the FX.
+    Layer* A = deckLayer(0);
+    Layer* B = deckLayer(1);
+    bool hasDeck = false;
+    for (auto& l : layers) if (l && (l.get() == A || l.get() == B)) hasDeck = true;
+    // No decks loaded at all = the FX run on the plain canvas output.
+    if (!hasDeck && (A || B)) { for (float& v : fx.level) v = 0.0f; return fx; }
+    // Two screens up = play the top deck against the one under it.
+    if (A && B && A->visible && B->visible && A->opacity > 0.05f && B->opacity > 0.05f) {
+        int ia = deckLayerIndex(0), ib = deckLayerIndex(1);
+        fx.anchorId = (ia > ib ? A : B)->id;
+    }
+    return fx;
+}
+
 void Application::deckTick(float dt) {
     deckEnsureRouted(0);
     deckEnsureRouted(1);
@@ -23646,7 +24391,7 @@ void Application::deckTick(float dt) {
     // takes over, so the on-screen slider still works — and a move during a
     // running show takes the show over by hand.
     {
-        float v = m_midiManager.getCCValue(-1, deckXfadeCC());
+        float v = m_midiManager.getCCValue(surfCh(deckXfadeCC()), surfCC(deckXfadeCC()));
         if (v >= 0.0f && v != m_deckFaderPrev) {
             if (m_deckFaderPrev >= 0.0f) {
                 if (m_showRunning) m_deckHand = true;   // hand mix; the show keeps rolling
@@ -23692,6 +24437,27 @@ void Application::deckTick(float dt) {
         return;
     }
 
+    // BLEND between the decks: the compositor mixes deck A with deck B
+    // ONLY (never the canvas under them) through a hidden _blend_<mode>
+    // shader. Crossfader 0 = A alone, middle = A and B blended at full
+    // strength, 1 = B alone. A sits under B, both fully up and Normal.
+    if (m_deckMixMode != BlendMode::Normal) {
+        int ia0 = deckLayerIndex(0), ib0 = deckLayerIndex(1);
+        if (ia0 >= 0 && ib0 >= 0 && ib0 < ia0) m_layerStack.moveLayer(ib0, ia0);   // B above A
+        std::string key = blendModeName(m_deckMixMode);
+        key.erase(std::remove(key.begin(), key.end(), ' '), key.end());
+        for (auto& c : key) c = (char)tolower((unsigned char)c);
+        A->opacity = 1.0f; A->visible = true; A->blendMode = BlendMode::Normal;
+        A->betweenRowActive = false;
+        B->opacity = 1.0f; B->visible = true; B->blendMode = BlendMode::Normal;
+        B->betweenRowActive = true;
+        B->betweenRowProgress = m_deckBlend;
+        B->betweenRowGLName = "_blend_" + key;
+        B->betweenRowShaderPath.clear();
+        m_deckGLLive = true; m_deckGLIn = 1; m_deckGLProgress = m_deckBlend; m_deckGLName = B->betweenRowGLName;
+        return;
+    }
+
     int ia = deckLayerIndex(0), ib = deckLayerIndex(1);
     Layer* top = ia > ib ? A : B;
     Layer* bot = ia > ib ? B : A;
@@ -23714,7 +24480,7 @@ void Application::deckTick(float dt) {
         in->betweenRowProgress = glIn ? m_deckBlend : 1.0f - m_deckBlend;
         in->betweenRowGLName = m_deckTransition;
         in->betweenRowShaderPath.clear();
-        m_deckGLLive = true; m_deckGLIn = glIn; m_deckGLProgress = in->betweenRowProgress;
+        m_deckGLLive = true; m_deckGLIn = glIn; m_deckGLProgress = in->betweenRowProgress; m_deckGLName = m_deckTransition;
         return;
     }
 
@@ -23725,11 +24491,19 @@ void Application::deckTick(float dt) {
     // the canvas layers, the top deck onto that), and the crossfader becomes
     // two level faders that are both full in the middle — so a centred
     // fader shows A and B blended together at full strength.
-    if (m_deckBlendModes[0] != BlendMode::Normal || m_deckBlendModes[1] != BlendMode::Normal) {
+    // The centre BLEND (m_deckMixMode) is the mode BETWEEN the two decks:
+    // the top deck blends onto the bottom one with it, the bottom deck sits
+    // Normal — it wins over the per-deck header modes.
+    BlendMode effMode[2] = {m_deckBlendModes[0], m_deckBlendModes[1]};
+    if (m_deckMixMode != BlendMode::Normal) {
+        effMode[top == B ? 1 : 0] = m_deckMixMode;
+        effMode[top == B ? 0 : 1] = BlendMode::Normal;
+    }
+    if (effMode[0] != BlendMode::Normal || effMode[1] != BlendMode::Normal) {
         float aAmt = std::min(1.0f, 2.0f * (1.0f - mix));
         float bAmt = std::min(1.0f, 2.0f * mix);
-        A->opacity = aAmt; A->blendMode = m_deckBlendModes[0];
-        B->opacity = bAmt; B->blendMode = m_deckBlendModes[1];
+        A->opacity = aAmt; A->blendMode = effMode[0];
+        B->opacity = bAmt; B->blendMode = effMode[1];
         bool keepLive = m_showRunning || UIManager::sShowOpen;
         A->visible = keepLive || aAmt > 0.001f;
         B->visible = keepLive || bAmt > 0.001f;
@@ -23952,6 +24726,58 @@ void Application::drawEthereaSdkPanel() {
     }
 }
 
+// Save an ISF shader into the connected ShaderClaw library: <slug>.fs
+// (never clobbers), a manifest entry under "Imported", then a rescan so it
+// shows up in the gallery / library right away.
+bool Application::importShaderToLibrary(const std::string& name, const std::string& isfCode,
+                                        std::string& outPath, std::string& err) {
+    namespace fs = std::filesystem;
+    if (!m_shaderClaw.isConnected()) { err = "no shader library connected"; return false; }
+    try {
+        std::string slug;
+        for (char c : name) {
+            if (isalnum((unsigned char)c)) slug += (char)tolower((unsigned char)c);
+            else if (!slug.empty() && slug.back() != '_') slug += '_';
+        }
+        while (!slug.empty() && slug.back() == '_') slug.pop_back();
+        if (slug.empty()) slug = "pasted_shader";
+        fs::path dir(m_shaderClaw.shadersDir());
+        fs::path dst = dir / (slug + ".fs");
+        for (int n = 2; fs::exists(dst); n++) dst = dir / (slug + "_" + std::to_string(n) + ".fs");
+        { std::ofstream out(dst); if (!out) { err = "can't write " + dst.string(); return false; } out << isfCode; }
+
+        fs::path manifestPath = dir / "manifest.json";
+        nlohmann::json manifest = nlohmann::json::array();
+        if (fs::exists(manifestPath)) { std::ifstream mf(manifestPath); if (mf) mf >> manifest; }
+        if (!manifest.is_array()) manifest = nlohmann::json::array();
+        int nextId = 1000;
+        for (auto& e : manifest)
+            if (e.contains("id") && e["id"].is_number()) nextId = std::max(nextId, e["id"].get<int>() + 1);
+        std::string pretty;
+        bool capNext = true;
+        for (char c : name) {
+            if (c == '_' || c == '-') { pretty += ' '; capNext = true; }
+            else if (capNext && isalpha((unsigned char)c)) { pretty += (char)toupper((unsigned char)c); capNext = false; }
+            else { pretty += c; capNext = (c == ' '); }
+        }
+        nlohmann::json entry;
+        entry["id"] = nextId;
+        entry["title"] = pretty.empty() ? "Pasted Shader" : pretty;
+        entry["description"] = "Imported shader.";
+        entry["type"] = "generator";
+        entry["categories"] = nlohmann::json::array({"Imported", "Generator"});
+        entry["file"] = dst.filename().string();
+        manifest.push_back(entry);
+        { std::ofstream out(manifestPath); out << manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace); }
+        m_shaderClaw.refreshManifest();
+        outPath = dst.string();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 void Application::setVoiceContinuous(bool on) {
     m_voiceContinuous = on;
     if (on) {
@@ -23969,7 +24795,8 @@ int Application::deckXfadeCC() {
         m_deckXfadeLoaded = true;
         m_deckXfadeCC = easelPrefsLoad().value("xfadeCC", -1);
     }
-    return m_deckXfadeCC >= 0 ? m_deckXfadeCC : lcxlBank(0)[7];
+    if (m_deckXfadeCC >= 0) return m_deckXfadeCC;
+    return showAlias8() ? kA8Master : lcxlBank(0)[7];   // Alias 8: master fader = A/B
 }
 
 void Application::setMidiEnabled(bool on) {
@@ -23979,6 +24806,87 @@ void Application::setMidiEnabled(bool on) {
 
 void Application::deckXfadeSave() {
     easelPrefsSet("xfadeCC", m_deckXfadeCC);
+}
+
+// ── Alias 8 LEARN ──────────────────────────────────────────────────────
+// -2 = "hands off" calibration (anything that moves now is noise and is
+// ignored for the rest of the learn), 0..40 = waiting for that control,
+// -1 = off. A knob/fader is taken once one clean CC has swept >= 24 steps;
+// a button on its first NoteOn (or a CC that jumps to >= 64).
+void Application::a8LoadMap() {
+    static bool loaded = false;
+    if (loaded) return;
+    loaded = true;
+    auto j = easelPrefsLoad();
+    if (j.contains("alias8Map") && j["alias8Map"].is_array() && j["alias8Map"].size() == kA8Steps)
+        for (int i = 0; i < kA8Steps; i++) a8Slot(i) = j["alias8Map"][i].get<int>();
+}
+
+void Application::a8LearnStart() {
+    m_a8LearnStep = -2;
+    m_a8LearnT0 = ImGui::GetTime();
+    m_a8Noisy.clear();
+    m_a8Taken.clear();
+    m_a8Span.clear();
+    std::cerr << "[Alias8] learn: hands off for calibration" << std::endl;
+}
+
+void Application::a8LearnAdvance(int code) {
+    if (code != -999) {
+        a8Slot(m_a8LearnStep) = code;
+        m_a8Taken.insert(code);
+        std::cerr << "[Alias8] step " << m_a8LearnStep << " <- code " << code << std::endl;
+    }
+    m_a8Span.clear();
+    m_a8LearnStep++;
+    if (m_a8LearnStep >= kA8Steps) {
+        m_a8LearnStep = -1;
+        nlohmann::json arr = nlohmann::json::array();
+        for (int i = 0; i < kA8Steps; i++) arr.push_back(a8Slot(i));
+        easelPrefsSet("alias8Map", arr);
+        std::cerr << "[Alias8] learn done, map saved" << std::endl;
+        if (Layer* t = resolveShowTarget()) autoMapShaderToLCXL(t->source.get());
+    }
+}
+
+void Application::a8LearnFeed(const std::vector<MIDIEvent>& events) {
+    a8LoadMap();
+    if (m_a8LearnStep == -1) return;
+    const double now = ImGui::GetTime();
+    if (m_a8LearnStep == -2) {
+        for (const auto& ev : events)
+            if (ev.type == 0 && ev.number >= 0 && ev.number < 128 && ev.channel >= 0 && ev.channel < 16)
+                m_a8Noisy.insert(surfCode(ev.channel, ev.number));
+        if (now - m_a8LearnT0 > 2.0) {
+            std::cerr << "[Alias8] learn: " << m_a8Noisy.size() << " noisy control(s) ignored" << std::endl;
+            m_a8LearnStep = 0;
+            m_a8Span.clear();
+        }
+        return;
+    }
+    const bool wantButton = m_a8LearnStep >= 25;
+    for (const auto& ev : events) {
+        if (ev.number < 0 || ev.number > 127 || ev.channel < 0 || ev.channel > 15) continue;
+        if (wantButton && ev.type == 1 && ev.value > 0) {
+            int code = 5000 + ev.channel * 128 + ev.number;
+            if (!m_a8Taken.count(code)) { a8LearnAdvance(code); return; }
+            continue;
+        }
+        if (ev.type != 0) continue;
+        int code = surfCode(ev.channel, ev.number);
+        if (m_a8Noisy.count(code) || m_a8Taken.count(code)) continue;
+        if (wantButton) {
+            if (ev.value >= 64) { a8LearnAdvance(code); return; }
+            continue;
+        }
+        auto it = m_a8Span.find(code);
+        if (it == m_a8Span.end()) { m_a8Span[code] = {ev.value, ev.value}; continue; }
+        auto& sp = it->second;
+        sp.first = std::min(sp.first, ev.value);
+        sp.second = std::max(sp.second, ev.value);
+        // a real turn sweeps far; crosstalk wobbles a little
+        if (sp.second - sp.first >= 48) { a8LearnAdvance(code); return; }
+    }
 }
 
 // A gallery show is a timeline of clips, one layer per shader. While it
@@ -24040,6 +24948,226 @@ void Application::deckShowSync() {
 //   SPEED ‹ 1.00 ›        KNOBS · TRANSITION · TIMELINE        ‹ 1.00 › SPEED
 //   (▶) [KNOBS|GO›]   A ───────●─────── B  [transition ▾]   [‹GO|KNOBS] (▶)
 //   ┌ tab content ┐
+// ── ARRANGE PROJECTORS ─────────────────────────────────────────────────
+// Every projector zone in the span is a rectangle you drag into place —
+// like macOS Arrange Displays — so the one canvas flows across them the way
+// the surfaces sit in the room. Drag = move (edges snap; hold Alt to stop
+// snapping), corner dot = size, top dot = rotate (15° steps; Shift = free).
+void Application::renderSpanArranger() {
+    if (!m_spanArrangeOpen) return;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowSize(ImVec2(860, 620), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 14));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.075f, 0.09f, 0.98f));
+    bool open = true;
+    if (!ImGui::Begin("Arrange projectors###spanArrange", &open, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::End(); ImGui::PopStyleColor(); ImGui::PopStyleVar(2);
+        if (!open) m_spanArrangeOpen = false;
+        return;
+    }
+    if (m_span.layout == 0) m_span.layout = 1;   // arranging = one canvas on
+    auto zs = spanZones();
+
+    // ── zones in the canvas ──
+    ImGui::TextDisabled("ZONES IN THE CANVAS");
+    ImGui::SameLine();
+    for (size_t zi = 0; zi < m_zones.size(); zi++) {
+        OutputZone* zp = m_zones[zi].get();
+        if (!zp) continue;
+        bool in = spanMember(zp);
+        ImGui::SameLine();
+        ImGui::PushID((int)zi);
+        if (in) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.55f, 1.0f, 0.9f));
+        if (ImGui::Button(zp->name.c_str())) {
+            if (m_span.members.empty()) for (auto& zz : m_zones) if (spanMember(zz.get())) m_span.members.insert(zoneXformKey(*zz));
+            const std::string& k = zoneXformKey(*zp);
+            if (in) m_span.members.erase(k); else m_span.members.insert(k);
+            if (m_span.members.empty()) m_span.members.insert("-");
+        }
+        if (in) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(in ? "in the canvas (click to take out)" : "click to add to the canvas");
+        ImGui::PopID();
+    }
+    zs = spanZones();
+
+    // ── presets + selected-zone tools ──
+    if (ImGui::Button("Side by side")) spanPreset(1);
+    ImGui::SameLine();
+    if (ImGui::Button("Stacked")) spanPreset(2);
+    ImGui::SameLine(0, 18);
+    SpanPlace* sel = nullptr;
+    OutputZone* selZone = nullptr;
+    for (auto* z : zs) if (zoneXformKey(*z) == m_spanSel) { sel = &m_span.places[m_spanSel]; selZone = z; }
+    if (!sel && !zs.empty()) { m_spanSel = zoneXformKey(*zs.front()); sel = &m_span.places[m_spanSel]; selZone = zs.front(); }
+    ImGui::BeginDisabled(!sel);
+    if (ImGui::Button("Rotate 90\xc2\xb0") && sel) sel->rot = std::fmod(sel->rot + 90.0f, 360.0f);
+    ImGui::SameLine();
+    if (ImGui::Button("Flip 180\xc2\xb0") && sel) sel->rot = std::fmod(sel->rot + 180.0f, 360.0f);
+    ImGui::SameLine();
+    if (ImGui::Button("Real size") && sel && selZone) sel->w = (float)selZone->width;
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, 18);
+    if (ImGui::Button("Done")) open = false;
+
+    if (zs.empty()) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("Pick at least two zones above (wall + ceiling). Each one becomes a rectangle you can drag into place.");
+        ImGui::End(); ImGui::PopStyleColor(); ImGui::PopStyleVar(2);
+        if (!open) m_spanArrangeOpen = false;
+        return;
+    }
+
+    // ── the board ──
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    float fieldsH = 64.0f;
+    ImVec2 b0 = ImGui::GetCursorScreenPos();
+    ImVec2 bsz(avail.x, std::max(200.0f, avail.y - fieldsH));
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(b0, ImVec2(b0.x + bsz.x, b0.y + bsz.y), IM_COL32(16, 17, 21, 255), 8.0f);
+    ImGui::InvisibleButton("##board", bsz);
+    const bool boardHov = ImGui::IsItemHovered();
+    const bool boardAct = ImGui::IsItemActive();
+
+    // view: fit everything (frozen while dragging so things don't swim)
+    static float s_vx0 = 0, s_vy0 = 0, s_vs = 0.1f;
+    static int   s_drag = 0;                 // 1 move, 2 size, 3 rotate
+    static std::string s_dragKey;
+    static ImVec2 s_m0;
+    static SpanPlace s_p0;
+    if (s_drag == 0) {
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (auto* z : zs) { glm::vec2 c[4]; spanCorners(z, c); for (auto& q : c) { x0 = std::min(x0, q.x); y0 = std::min(y0, q.y); x1 = std::max(x1, q.x); y1 = std::max(y1, q.y); } }
+        float w = std::max(1.0f, x1 - x0), h = std::max(1.0f, y1 - y0);
+        float sc = std::min((bsz.x - 120.0f) / w, (bsz.y - 120.0f) / h);
+        s_vs = std::max(1e-4f, sc);
+        s_vx0 = (x0 + x1) * 0.5f - bsz.x * 0.5f / s_vs;
+        s_vy0 = (y0 + y1) * 0.5f - bsz.y * 0.5f / s_vs;
+    }
+    auto toScr = [&](glm::vec2 q) { return ImVec2(b0.x + (q.x - s_vx0) * s_vs, b0.y + (q.y - s_vy0) * s_vs); };
+    auto toArr = [&](ImVec2 m) { return glm::vec2(s_vx0 + (m.x - b0.x) / s_vs, s_vy0 + (m.y - b0.y) / s_vs); };
+    d->PushClipRect(b0, ImVec2(b0.x + bsz.x, b0.y + bsz.y), true);
+    // faint grid
+    for (float gx = b0.x + std::fmod(-s_vx0 * s_vs, 40.0f); gx < b0.x + bsz.x; gx += 40.0f) d->AddLine(ImVec2(gx, b0.y), ImVec2(gx, b0.y + bsz.y), IM_COL32(255, 255, 255, 8));
+    for (float gy = b0.y + std::fmod(-s_vy0 * s_vs, 40.0f); gy < b0.y + bsz.y; gy += 40.0f) d->AddLine(ImVec2(b0.x, gy), ImVec2(b0.x + bsz.x, gy), IM_COL32(255, 255, 255, 8));
+
+    ImVec2 mouse = ImGui::GetIO().MousePos;
+    std::string hoverKey; int hoverPart = 0;
+    for (int pass = 0; pass < 2; pass++) {               // pass 0 draw others, pass 1 draw the selected on top
+        for (auto* z : zs) {
+            const std::string& k = zoneXformKey(*z);
+            bool isSel = (k == m_spanSel);
+            if ((pass == 1) != isSel) continue;
+            glm::vec2 c[4]; spanCorners(z, c);
+            ImVec2 q[4] = { toScr(c[0]), toScr(c[1]), toScr(c[2]), toScr(c[3]) };
+            GLuint zt = z->canvasTexture ? z->canvasTexture : z->compositor.resultTexture();
+            if (zt) d->AddImageQuad((ImTextureID)(intptr_t)zt, q[0], q[1], q[2], q[3], ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0), IM_COL32(255, 255, 255, 200));
+            else    d->AddQuadFilled(q[0], q[1], q[2], q[3], IM_COL32(40, 44, 52, 255));
+            d->AddQuad(q[0], q[1], q[2], q[3], isSel ? IM_COL32(80, 150, 255, 255) : IM_COL32(255, 255, 255, 110), isSel ? 2.5f : 1.2f);
+            // top edge marker (which way is "up" for this projector)
+            ImVec2 tm((q[0].x + q[1].x) * 0.5f, (q[0].y + q[1].y) * 0.5f);
+            d->AddLine(q[0], q[1], isSel ? IM_COL32(80, 150, 255, 255) : IM_COL32(255, 255, 255, 170), 4.0f);
+            ImVec2 ctr((q[0].x + q[2].x) * 0.5f, (q[0].y + q[2].y) * 0.5f);
+            std::string lbl = z->name;
+            ImVec2 ts = ImGui::CalcTextSize(lbl.c_str());
+            d->AddRectFilled(ImVec2(ctr.x - ts.x * 0.5f - 8, ctr.y - ts.y * 0.5f - 4), ImVec2(ctr.x + ts.x * 0.5f + 8, ctr.y + ts.y * 0.5f + 4), IM_COL32(0, 0, 0, 170), 10.0f);
+            d->AddText(ImVec2(ctr.x - ts.x * 0.5f, ctr.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 240), lbl.c_str());
+            // handles (selected only): size = bottom-right corner, rotate = above the top edge
+            glm::vec2 up = glm::normalize(glm::vec2(tm.x - ctr.x, tm.y - ctr.y) + glm::vec2(1e-6f));
+            ImVec2 rh(tm.x + up.x * 26.0f, tm.y + up.y * 26.0f);
+            if (isSel) {
+                d->AddLine(tm, rh, IM_COL32(80, 150, 255, 200), 1.5f);
+                d->AddCircleFilled(rh, 7.0f, IM_COL32(80, 150, 255, 255));
+                d->AddCircleFilled(q[2], 7.0f, IM_COL32(255, 255, 255, 255));
+                d->AddCircle(q[2], 7.0f, IM_COL32(80, 150, 255, 255), 0, 2.0f);
+            }
+            // hit test (selected handles first)
+            auto dist2 = [](ImVec2 a, ImVec2 b) { return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y); };
+            if (isSel && dist2(mouse, rh) < 100) { hoverKey = k; hoverPart = 3; }
+            else if (isSel && dist2(mouse, q[2]) < 100) { hoverKey = k; hoverPart = 2; }
+            else if (hoverPart < 2) {
+                glm::vec2 m = toArr(mouse);
+                const SpanPlace& p = m_span.places[k];
+                float r = glm::radians(p.rot), cs = std::cos(r), sn = std::sin(r);
+                glm::vec2 dm = m - glm::vec2(p.cx, p.cy);
+                glm::vec2 loc(cs * dm.x + sn * dm.y, -sn * dm.x + cs * dm.y);
+                float hw = p.w * 0.5f, hh = hw * z->height / std::max(1, z->width);
+                if (std::fabs(loc.x) <= hw && std::fabs(loc.y) <= hh && (hoverPart == 0 || isSel)) { hoverKey = k; hoverPart = 1; }
+            }
+        }
+    }
+    d->PopClipRect();
+
+    // ── interaction ──
+    if (boardHov && ImGui::IsMouseClicked(0)) {
+        if (!hoverKey.empty()) {
+            m_spanSel = hoverKey;
+            s_drag = hoverPart; s_dragKey = hoverKey; s_m0 = mouse; s_p0 = m_span.places[hoverKey];
+        }
+    }
+    if (s_drag && (!boardAct || !ImGui::IsMouseDown(0))) s_drag = 0;
+    if (s_drag && m_span.places.count(s_dragKey)) {
+        SpanPlace& p = m_span.places[s_dragKey];
+        OutputZone* dz = nullptr;
+        for (auto* z : zs) if (zoneXformKey(*z) == s_dragKey) dz = z;
+        glm::vec2 m0 = toArr(s_m0), m1 = toArr(mouse);
+        if (s_drag == 1) {
+            p.cx = s_p0.cx + (m1.x - m0.x);
+            p.cy = s_p0.cy + (m1.y - m0.y);
+            if (!ImGui::GetIO().KeyAlt && dz) {
+                // snap my bounding box's edges to the others' (10 px on screen)
+                glm::vec2 c[4]; spanCorners(dz, c);
+                float ax0 = 1e30f, ay0 = 1e30f, ax1 = -1e30f, ay1 = -1e30f;
+                for (auto& q : c) { ax0 = std::min(ax0, q.x); ay0 = std::min(ay0, q.y); ax1 = std::max(ax1, q.x); ay1 = std::max(ay1, q.y); }
+                float th = 10.0f / s_vs, bx = th + 1, by = th + 1;
+                for (auto* z : zs) {
+                    if (z == dz) continue;
+                    glm::vec2 o[4]; spanCorners(z, o);
+                    float ox0 = 1e30f, oy0 = 1e30f, ox1 = -1e30f, oy1 = -1e30f;
+                    for (auto& q : o) { ox0 = std::min(ox0, q.x); oy0 = std::min(oy0, q.y); ox1 = std::max(ox1, q.x); oy1 = std::max(oy1, q.y); }
+                    for (float dx : { ox0 - ax1, ox1 - ax0, ox0 - ax0, ox1 - ax1, (ox0 + ox1 - ax0 - ax1) * 0.5f }) if (std::fabs(dx) < std::fabs(bx)) bx = dx;
+                    for (float dy : { oy0 - ay1, oy1 - ay0, oy0 - ay0, oy1 - ay1, (oy0 + oy1 - ay0 - ay1) * 0.5f }) if (std::fabs(dy) < std::fabs(by)) by = dy;
+                }
+                if (std::fabs(bx) <= th) p.cx += bx;
+                if (std::fabs(by) <= th) p.cy += by;
+            }
+        } else if (s_drag == 2) {
+            float d0 = glm::length(m0 - glm::vec2(s_p0.cx, s_p0.cy)), d1 = glm::length(m1 - glm::vec2(s_p0.cx, s_p0.cy));
+            if (d0 > 1e-3f) p.w = std::max(50.0f, s_p0.w * d1 / d0);
+        } else if (s_drag == 3) {
+            glm::vec2 v = m1 - glm::vec2(p.cx, p.cy);
+            float a = glm::degrees(std::atan2(v.y, v.x)) + 90.0f;   // handle sits "above" (-y) at rot 0
+            if (!ImGui::GetIO().KeyShift) a = std::round(a / 15.0f) * 15.0f;
+            a = std::fmod(a + 360.0f, 360.0f);
+            p.rot = a;
+        }
+    }
+    if (boardHov && s_drag == 0) {
+        if (hoverPart == 3) ImGui::SetTooltip("drag to rotate (15\xc2\xb0 steps, Shift = free)");
+        else if (hoverPart == 2) ImGui::SetTooltip("drag to resize");
+        else if (hoverPart == 1) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    }
+
+    // ── numbers for the selected zone ──
+    if (sel && selZone) {
+        ImGui::Spacing();
+        ImGui::Text("%s", selZone->name.c_str());
+        ImGui::SameLine(0, 14);
+        float fw = std::max(90.0f, (ImGui::GetContentRegionAvail().x - 60.0f) / 4.0f - 8.0f);
+        ImGui::SetNextItemWidth(fw); ImGui::DragFloat("##sx", &sel->cx, 2.0f, -1e5f, 1e5f, "X %.0f");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(fw); ImGui::DragFloat("##sy", &sel->cy, 2.0f, -1e5f, 1e5f, "Y %.0f");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(fw); ImGui::DragFloat("##sw", &sel->w, 2.0f, 50.0f, 1e5f, "Size %.0f");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(fw); ImGui::DragFloat("##sr", &sel->rot, 0.5f, -360.0f, 360.0f, "Rotate %.1f\xc2\xb0");
+        ImGui::TextDisabled("Drag the zones so they sit like the surfaces in the room. The thick edge is each projector's top.");
+    }
+
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    if (!open) m_spanArrangeOpen = false;
+}
+
 void Application::renderShowPanel() {
     static bool s_wasOpen = false;
     if (!UIManager::sShowOpen) { s_wasOpen = false; return; }
@@ -24154,7 +25282,7 @@ void Application::renderShowPanel() {
         ImVec2 origin = ImGui::GetCursorScreenPos();
         ImDrawList* d = ImGui::GetWindowDrawList();
         const float gap = UIManager::kPageInset;   // between the columns, same as everywhere
-        const float headerH = 42.0f, barH = 44.0f, transportH = 92.0f;
+        const float headerH = 42.0f, barH = 44.0f, transportH = 128.0f;
         float previewH = std::max(150.0f, std::min(avail.y * 0.36f, 420.0f));
         float sideW = std::max(200.0f, std::min(avail.x * 0.27f, previewH * 16.0f / 9.0f));
         float mainW = avail.x - 2.0f * (sideW + gap);
@@ -24205,6 +25333,7 @@ void Application::renderShowPanel() {
             ImGui::PushID(4600 + di);
             if (ImGui::BeginChild("##library", ImVec2(lw, lh), false, ImGuiWindowFlags_NoScrollbar)) {
                 static char sFilter[2][64] = {{0}, {0}};
+                static bool sLibRecent[2] = {false, false};   // per deck: RECENTLY ADDED view
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.58f, 0.64f, 1));
                 ImGui::AlignTextToFramePadding();
                 float libW = ImGui::GetContentRegionAvail().x;
@@ -24241,12 +25370,14 @@ void Application::renderShowPanel() {
                     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
                     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1, 1, 1, 0.06f));
                     ImGui::SetNextItemWidth(-FLT_MIN);
-                    const char* curList = onListNow ? m_deckPlaylists[listSel].name.c_str() : "ALL SHADERS";
+                    const char* curList = onListNow ? m_deckPlaylists[listSel].name.c_str()
+                                        : sLibRecent[di] ? "RECENTLY ADDED" : "ALL SHADERS";
                     if (ImGui::BeginCombo("##list", curList)) {
-                        if (ImGui::Selectable("ALL SHADERS", !onListNow)) listSel = -1;
+                        if (ImGui::Selectable("ALL SHADERS", !onListNow && !sLibRecent[di])) { listSel = -1; sLibRecent[di] = false; }
+                        if (ImGui::Selectable("RECENTLY ADDED", !onListNow && sLibRecent[di])) { listSel = -1; sLibRecent[di] = true; }
                         for (int pi = 0; pi < (int)m_deckPlaylists.size(); pi++) {
                             ImGui::PushID(pi);
-                            if (ImGui::Selectable(m_deckPlaylists[pi].name.c_str(), listSel == pi)) listSel = pi;
+                            if (ImGui::Selectable(m_deckPlaylists[pi].name.c_str(), listSel == pi)) { listSel = pi; sLibRecent[di] = false; }
                             ImGui::PopID();
                         }
                         ImGui::Separator();
@@ -24370,7 +25501,18 @@ void Application::renderShowPanel() {
                     }
                     n = 1;
                 }
-                for (const auto& e : libraryEntries()) {
+                // RECENTLY ADDED: the newest shaders first (manifest id)
+                std::vector<const ShaderClawBridge::ShaderEntry*> libOrder;
+                for (const auto& e : libraryEntries()) libOrder.push_back(&e);
+                if (sLibRecent[di] && !onList) {
+                    libOrder.erase(std::remove_if(libOrder.begin(), libOrder.end(),
+                                   [](const ShaderClawBridge::ShaderEntry* e) { return e->id <= 0; }), libOrder.end());
+                    std::stable_sort(libOrder.begin(), libOrder.end(),
+                                     [](const ShaderClawBridge::ShaderEntry* a, const ShaderClawBridge::ShaderEntry* b) { return a->id > b->id; });
+                    if (libOrder.size() > 60) libOrder.resize(60);
+                }
+                for (const auto* ep : libOrder) {
+                    const auto& e = *ep;
                     if (e.type == "transition") continue;
                     if (onList && !listHas(listSel, e.fullPath)) continue;
                     std::string t = e.title.empty() ? e.file : e.title;
@@ -24518,67 +25660,8 @@ void Application::renderShowPanel() {
                 float sx = di == 0 ? xA : xB + sideW - ss.x;
                 d->AddText(ImVec2(sx, y + 24), kDim, sub.c_str());
             }
-            // centre: the page's name. LIBRARY lives on the decks, AUTO-MAP
-            // and RESET in the transition row under the crossfader.
-            // PROJECTORS: separate pictures, or one canvas across the zones
-            // (SPAN — side by side or stacked). Always visible, page centre.
-            {
-                const char* cap = "PROJECTORS";
-                const char* opt[3] = { "Separate", "One canvas: side by side", "One canvas: stacked" };
-                const char* tip[3] = { "every projector zone shows the whole picture",
-                                       "one picture across the zones, left to right",
-                                       "one picture across the zones, top to bottom (ceiling above wall)" };
-                const float ph = 26.0f, padX = 12.0f;
-                float wOpt[3], total = 0;
-                for (int i = 0; i < 3; i++) { wOpt[i] = ImGui::CalcTextSize(opt[i]).x + 2 * padX; total += wOpt[i]; }
-                ImVec2 cs = ImGui::CalcTextSize(cap);
-                const bool canSwap = m_span.layout != 0;
-                const float swapW = canSwap ? ImGui::CalcTextSize("SWAP").x + 20.0f : 0.0f;
-                float full = cs.x + 10.0f + total + (canSwap ? 6.0f + swapW : 0.0f);
-                float x = xM + std::max(0.0f, (mainW - full) * 0.5f);
-                float yy = y + (headerH - 4 - ph) * 0.5f;
-                d->AddText(ImVec2(x, yy + (ph - cs.y) * 0.5f), IM_COL32(120, 128, 142, 200), cap);
-                x += cs.x + 10.0f;
-                ImVec2 g0(x, yy), g1(x + total, yy + ph);
-                d->AddRectFilled(g0, g1, IM_COL32(255, 255, 255, 14), ph * 0.5f);
-                for (int i = 0; i < 3; i++) {
-                    ImGui::SetCursorScreenPos(ImVec2(x, yy));
-                    ImGui::PushID(4900 + i);
-                    bool clk = ImGui::InvisibleButton("##proj", ImVec2(wOpt[i], ph));
-                    bool hov = ImGui::IsItemHovered();
-                    ImGui::PopID();
-                    bool sel = m_span.layout == i;
-                    if (sel) d->AddRectFilled(ImVec2(x + 2, yy + 2), ImVec2(x + wOpt[i] - 2, yy + ph - 2),
-                                              i == 0 ? IM_COL32(255, 255, 255, 235) : kBlue, ph * 0.5f);
-                    else if (hov) d->AddRectFilled(ImVec2(x + 2, yy + 2), ImVec2(x + wOpt[i] - 2, yy + ph - 2), IM_COL32(255, 255, 255, 30), ph * 0.5f);
-                    ImVec2 ts = ImGui::CalcTextSize(opt[i]);
-                    d->AddText(ImVec2(x + (wOpt[i] - ts.x) * 0.5f, yy + (ph - ts.y) * 0.5f),
-                               sel ? IM_COL32(12, 13, 16, 255) : IM_COL32(214, 220, 230, hov ? 255 : 170), opt[i]);
-                    if (hov) {
-                        if (i != 0 && spanZones().empty() && m_zones.size() < 2) ImGui::SetTooltip("%s\n(needs two zones)", tip[i]);
-                        else ImGui::SetTooltip("%s", tip[i]);
-                    }
-                    if (clk) m_span.layout = i;
-                    x += wOpt[i];
-                }
-                if (canSwap) {
-                    x += 6.0f;
-                    ImGui::SetCursorScreenPos(ImVec2(x, yy));
-                    bool clk = ImGui::InvisibleButton("##spanSwap", ImVec2(swapW, ph));
-                    bool hov = ImGui::IsItemHovered();
-                    d->AddRectFilled(ImVec2(x, yy), ImVec2(x + swapW, yy + ph), IM_COL32(255, 255, 255, m_span.reverse ? 60 : (hov ? 34 : 14)), ph * 0.5f);
-                    const char* sw = "SWAP";
-                    ImVec2 ts = ImGui::CalcTextSize(sw);
-                    d->AddText(ImVec2(x + (swapW - ts.x) * 0.5f, yy + (ph - ts.y) * 0.5f), IM_COL32(230, 235, 245, 230), sw);
-                    if (hov) {
-                        auto zs = spanZones();
-                        std::string order;
-                        for (size_t i = 0; i < zs.size(); i++) order += (i ? (m_span.layout == 1 ? "  |  " : "  /  ") : "") + zs[i]->name;
-                        ImGui::SetTooltip("swap the order of the zones\nnow: %s", order.c_str());
-                    }
-                    if (clk) m_span.reverse = !m_span.reverse;
-                }
-            }
+            // PROJECTORS (Separate / One canvas / Arrange) lives in the
+            // Mapping panel now — it is a setup choice, not a performance one.
         }
         y += headerH;
 
@@ -24648,9 +25731,9 @@ void Application::renderShowPanel() {
             float aspect = (z.height > 0) ? (float)z.width / (float)z.height : 16.0f / 9.0f;
             // SPAN on: preview the whole joined canvas (each zone's slice in place)
             auto spanZs = spanZones();
-            int spanTW = 0, spanTH = 0; glm::vec4 spanSl0;
-            const bool spanPreview = !spanZs.empty() && spanSlice(spanZs.front(), spanSl0, &spanTW, &spanTH) && spanTW > 0 && spanTH > 0;
-            if (spanPreview) aspect = (float)spanTW / (float)spanTH;
+            SpanInfo spanIn;
+            const bool spanPreview = !spanZs.empty() && spanInfo(spanIn);
+            if (spanPreview) aspect = std::max(1.0f, spanIn.x1 - spanIn.x0) / std::max(1.0f, spanIn.y1 - spanIn.y0);
             float ph = previewH, pw = ph * aspect;
             if (pw > mainW) { pw = mainW; ph = pw / aspect; }
             ImVec2 p0(xM + (mainW - pw) * 0.5f, y + (previewH - ph) * 0.5f);
@@ -24670,14 +25753,17 @@ void Application::renderShowPanel() {
             }
             d->AddRectFilled(ImVec2(xM, y), ImVec2(xM + mainW, y + previewH), IM_COL32(0, 0, 0, 255), 6.0f);
             if (spanPreview) {
+                float bw = std::max(1.0f, spanIn.x1 - spanIn.x0), bh = std::max(1.0f, spanIn.y1 - spanIn.y0);
+                auto toScr = [&](glm::vec2 q) { return ImVec2(p0.x + (q.x - spanIn.x0) / bw * pw, p0.y + (q.y - spanIn.y0) / bh * ph); };
                 for (auto* sz : spanZs) {
-                    glm::vec4 sl;
-                    if (!spanSlice(sz, sl)) continue;
+                    glm::vec2 c[4]; spanCorners(sz, c);
                     GLuint zt = sz->canvasTexture ? sz->canvasTexture : sz->compositor.resultTexture();
-                    ImVec2 q0(p0.x + sl.x * pw, p0.y + sl.y * ph), q1(q0.x + sl.z * pw, q0.y + sl.w * ph);
-                    if (zt) d->AddImage((ImTextureID)(intptr_t)zt, q0, q1, ImVec2(0, 1), ImVec2(1, 0));
-                    d->AddRect(q0, q1, IM_COL32(255, 255, 255, 50), 0.0f, 0, 1.0f);   // the seam
-                    d->AddText(ImVec2(q0.x + 6, q1.y - 18), IM_COL32(255, 255, 255, 150), sz->name.c_str());
+                    if (zt) d->AddImageQuad((ImTextureID)(intptr_t)zt, toScr(c[0]), toScr(c[1]), toScr(c[2]), toScr(c[3]),
+                                            ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0));
+                    d->AddPolyline(std::array<ImVec2, 4>{toScr(c[0]), toScr(c[1]), toScr(c[2]), toScr(c[3])}.data(), 4, IM_COL32(255, 255, 255, 60), ImDrawFlags_Closed, 1.0f);
+                    ImVec2 lc = toScr((c[0] + c[2]) * 0.5f);
+                    ImVec2 ts = ImGui::CalcTextSize(sz->name.c_str());
+                    d->AddText(ImVec2(lc.x - ts.x * 0.5f, lc.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 130), sz->name.c_str());
                 }
             } else if (tex) d->AddImageRounded((ImTextureID)(intptr_t)tex, p0, ImVec2(p0.x + pw, p0.y + ph), ImVec2(0, 1), ImVec2(1, 0), IM_COL32(255, 255, 255, 255), 6.0f);
             bool mainActive = newest && target == newest;
@@ -24709,7 +25795,7 @@ void Application::renderShowPanel() {
                 for (size_t zi = 0; zi < m_zones.size(); zi++) {
                     OutputZone* zp = m_zones[zi].get();
                     if (!zp) continue;
-                    bool in = std::find(cur.begin(), cur.end(), zp) != cur.end();
+                    bool in = spanMember(zp);
                     ImVec2 ts = ImGui::CalcTextSize(zp->name.c_str());
                     float cw = ts.x + 22.0f, ch = 24.0f;
                     ImGui::SetCursorScreenPos(ImVec2(cx, cy));
@@ -24721,7 +25807,7 @@ void Application::renderShowPanel() {
                     d->AddText(ImVec2(cx + 11, cy + (ch - ts.y) * 0.5f), in ? IM_COL32(12, 13, 16, 255) : IM_COL32(220, 225, 235, hov ? 255 : 170), zp->name.c_str());
                     if (hov) { mainHov = false; ImGui::SetTooltip(in ? "click: take %s out of the canvas" : "click: add %s to the canvas", zp->name.c_str()); }
                     if (clk) {
-                        if (m_span.members.empty()) for (auto* c : cur) m_span.members.insert(zoneXformKey(*c));
+                        if (m_span.members.empty()) for (auto& zz : m_zones) if (spanMember(zz.get())) m_span.members.insert(zoneXformKey(*zz));
                         const std::string& k = zoneXformKey(*zp);
                         if (in) m_span.members.erase(k); else m_span.members.insert(k);
                         if (m_span.members.empty()) m_span.members.insert("-");   // explicit: none
@@ -24964,6 +26050,86 @@ void Application::renderShowPanel() {
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip(canReset ? "every parameter of %s back to the shader's defaults" : "reset works on shader layers", target ? target->name.c_str() : "");
                 }
                 ImGui::PopStyleColor(3);
+                ImGui::PopStyleVar();
+            }
+
+            // BLEND — how the two decks mix with each other. One chip per
+            // mode; anything but NORMAL stacks the decks (top deck blends
+            // onto the bottom one) and the crossfader's middle = both full.
+            {
+                const float rowY = cy + 27.0f + 34.0f, chipH = 26.0f, g = 4.0f;
+                struct Chip { BlendMode m; const char* label; };
+                static const Chip kChips[] = {
+                    {BlendMode::Normal, "NORMAL"}, {BlendMode::Add, "ADD"}, {BlendMode::Screen, "SCREEN"},
+                    {BlendMode::Multiply, "MULTIPLY"}, {BlendMode::Overlay, "OVERLAY"},
+                    {BlendMode::SoftLight, "SOFT"}, {BlendMode::HardLight, "HARD"},
+                    {BlendMode::Difference, "DIFF"}, {BlendMode::Exclusion, "EXCL"},
+                    {BlendMode::Subtract, "SUB"}, {BlendMode::ColorDodge, "DODGE"}, {BlendMode::ColorBurn, "BURN"},
+                };
+                const int nChips = (int)(sizeof(kChips) / sizeof(kChips[0]));
+                const char* tag = "BLEND";
+                ImVec2 ts = ImGui::CalcTextSize(tag);
+                float wTag = ts.x + 10.0f;
+                float avW = mainW - 2.0f * xfPad - wTag;
+                // as many chips as fit at their natural width; the rest
+                // live in a "+" menu
+                std::vector<float> cw(nChips);
+                for (int i = 0; i < nChips; i++) cw[i] = ImGui::CalcTextSize(kChips[i].label).x + 14.0f;
+                const float wMore = 28.0f;
+                int nFit = 0; float used = 0;
+                for (int i = 0; i < nChips; i++) {
+                    float need = used + cw[i] + (i ? g : 0);
+                    float reserve = (i < nChips - 1) ? (g + wMore) : 0.0f;
+                    if (need + reserve > avW) break;
+                    used = need; nFit++;
+                }
+                float total = wTag + used + (nFit < nChips ? g + wMore : 0.0f);
+                float rx = xM + std::max(0.0f, (mainW - total) * 0.5f);
+                // effective mode shown: the centre mix mode, or NORMAL when
+                // only per-deck header modes are in use
+                BlendMode cur = m_deckMixMode;
+                d->AddText(ImVec2(rx, rowY + (chipH - ts.y) * 0.5f), IM_COL32(120, 128, 142, 220), tag);
+                rx += wTag;
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+                for (int i = 0; i < nFit; i++) {
+                    bool on = cur == kChips[i].m;
+                    ImGui::PushID(4900 + i);
+                    ImGui::SetCursorScreenPos(ImVec2(rx, rowY));
+                    ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.961f, 0.965f, 0.973f, 0.92f) : ImVec4(1, 1, 1, 0.06f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ImVec4(1, 1, 1, 1) : ImVec4(1, 1, 1, 0.14f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, on ? ImVec4(0.05f, 0.06f, 0.08f, 1) : ImVec4(0.80f, 0.82f, 0.86f, 1));
+                    if (ImGui::Button(kChips[i].label, ImVec2(cw[i], chipH))) {
+                        m_deckMixMode = kChips[i].m;
+                        m_deckBlendModes[0] = m_deckBlendModes[1] = BlendMode::Normal;
+                        if (m_deckMixMode != BlendMode::Normal) decksToFront();
+                    }
+                    ImGui::PopStyleColor(3);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(kChips[i].m == BlendMode::Normal
+                            ? "NORMAL: the crossfader fades A into B"
+                            : "%s: deck A and deck B blend with each other (nothing else).\nCrossfader: left = A, middle = A + B blended, right = B.",
+                            blendModeName(kChips[i].m));
+                    ImGui::PopID();
+                    rx += cw[i] + g;
+                }
+                if (nFit < nChips) {
+                    bool hidden = false;
+                    for (int i = nFit; i < nChips; i++) if (cur == kChips[i].m) hidden = true;
+                    ImGui::SetCursorScreenPos(ImVec2(rx, rowY));
+                    ImGui::PushStyleColor(ImGuiCol_Button, hidden ? ImVec4(0.961f, 0.965f, 0.973f, 0.92f) : ImVec4(1, 1, 1, 0.06f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, hidden ? ImVec4(0.05f, 0.06f, 0.08f, 1) : ImVec4(0.80f, 0.82f, 0.86f, 1));
+                    if (ImGui::Button("+##blendMore", ImVec2(wMore, chipH))) ImGui::OpenPopup("##blendMorePop");
+                    ImGui::PopStyleColor(2);
+                    if (ImGui::BeginPopup("##blendMorePop")) {
+                        for (int i = nFit; i < nChips; i++)
+                            if (ImGui::Selectable(blendModeName(kChips[i].m), cur == kChips[i].m)) {
+                                m_deckMixMode = kChips[i].m;
+                                m_deckBlendModes[0] = m_deckBlendModes[1] = BlendMode::Normal;
+                                decksToFront();
+                            }
+                        ImGui::EndPopup();
+                    }
+                }
                 ImGui::PopStyleVar();
             }
             ImGui::PopStyleColor(2);
@@ -25260,29 +26426,119 @@ void Application::renderShowPanel() {
                         ImGui::SetCursorScreenPos(ImVec2(base.x + sliderX, cyy - ImGui::GetFrameHeight() * 0.5f));
                         ImGui::SetNextItemWidth(w - sliderX - 4.0f);
                         if (ImGui::BeginCombo("##texsrc", cur.c_str())) {
-                            if (ImGui::Selectable("None", cur == "None")) ss->unbindImageInput(in.name);
+                            // a "Shader from library" texture runs on its own hidden
+                            // managed layer (tex:<layer>:<input>); drop it when replaced
+                            const std::string texKey = "tex:" + std::to_string(L->id) + ":" + in.name;
+                            auto dropTexLayer = [&]() {
+                                for (int j = 0; j < m_layerStack.count(); j++)
+                                    if (m_layerStack[j] && m_layerStack[j]->managedKey == texKey) { removeManagedLayer(texKey); break; }
+                            };
+                            auto kitOn = [&]() { if (in.kit && ss->getFloat("kitTexMix", 0.0f) < 0.01f) ss->setFloat("kitTexMix", 1.0f); };
+                            if (ImGui::Selectable("None", cur == "None")) { ss->unbindImageInput(in.name); dropTexLayer(); }
+                            // ── another shader: pick from the library ──
+                            ImGui::SetNextWindowSizeConstraints(ImVec2(280, 0), ImVec2(380, 420));
+                            if (ImGui::BeginMenu("Shader from library")) {
+                                static char s_texFilt[64] = "";
+                                ImGui::SetNextItemWidth(-1);
+                                ImGui::InputTextWithHint("##texFilt", "search shaders", s_texFilt, sizeof(s_texFilt));
+                                std::string f = s_texFilt;
+                                for (auto& ch : f) ch = (char)std::tolower((unsigned char)ch);
+                                if (ImGui::BeginChild("##texLib", ImVec2(0, 320))) {
+                                    int shown = 0;
+                                    for (const auto& e : m_shaderClaw.shaders()) {
+                                        if (!L->source || e.fullPath == L->source->sourcePath()) continue;
+                                        std::string t = e.title.empty() ? e.file : e.title;
+                                        if (!f.empty()) {
+                                            std::string tl = t; for (auto& ch : tl) ch = (char)std::tolower((unsigned char)ch);
+                                            if (tl.find(f) == std::string::npos) continue;
+                                        }
+                                        ImGui::PushID(e.fullPath.c_str());
+                                        if (ImGui::Selectable(t.c_str())) {
+                                            ss->unbindImageInput(in.name);
+                                            ensureManagedShaderLayer(texKey, e.fullPath);
+                                            for (int j = 0; j < m_layerStack.count(); j++) {
+                                                auto& tl2 = m_layerStack[j];
+                                                if (!tl2 || tl2->managedKey != texKey || !tl2->source) continue;
+                                                tl2->name = t + " \xe2\x86\x92 " + L->name;
+                                                ss->bindImageInput(in.name, tl2->source->textureId(), tl2->source->width(),
+                                                                   tl2->source->height(), tl2->id, tl2->source->isFlippedV());
+                                                kitOn();
+                                                break;
+                                            }
+                                            ImGui::CloseCurrentPopup();
+                                        }
+                                        ImGui::PopID();
+                                        if (++shown > 400) break;
+                                    }
+                                    if (!shown) ImGui::TextDisabled("no match");
+                                }
+                                ImGui::EndChild();
+                                ImGui::EndMenu();
+                            }
+#ifdef __APPLE__
+                            // ── camera / body tracking ──
+                            {
+                                auto bindBody = [&](int kind) {
+                                    Layer* bl = ensureBodyLayer(kind);
+                                    if (!bl || !bl->source) return;
+                                    dropTexLayer();
+                                    ss->bindImageInput(in.name, bl->source->textureId(), std::max(2, bl->source->width()),
+                                                       std::max(2, bl->source->height()), bl->id, bl->source->isFlippedV());
+                                    kitOn();
+                                };
+                                if (ImGui::Selectable("Camera (body tracking)")) bindBody(0);
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("the live camera, the same picture the body tracking sees");
+                                if (ImGui::Selectable("Body silhouette")) bindBody(1);
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("white where a person is, black elsewhere (use Blend: Shader Mask to show the shader only on people)");
+                                if (ImGui::BeginMenu("Camera device")) {
+                                    refreshCameraDevices();
+                                    std::string curDev = m_visionTracker.deviceName();
+                                    if (ImGui::MenuItem("System default", nullptr, curDev.empty())) { restartBodyTracker(""); bindBody(0); }
+                                    for (auto& cd : m_cameraDevices)
+                                        if (ImGui::MenuItem(cd.name.c_str(), nullptr, curDev == cd.name)) { restartBodyTracker(cd.name); bindBody(0); }
+                                    ImGui::EndMenu();
+                                }
+                            }
+#endif
+                            // ── the other SHOW deck ──
+                            for (int dk = 0; dk < 2; dk++) {
+                                Layer* D = deckLayer(dk);
+                                if (!D || D == L || !D->source) continue;
+                                std::string item = std::string("Deck ") + (dk == 0 ? "A" : "B") + "  (" + D->name + ")";
+                                bool isCur = bit != binds.end() && bit->second.sourceLayerId == D->id;
+                                ImGui::PushID(9100 + dk);
+                                if (ImGui::Selectable(item.c_str(), isCur)) {
+                                    dropTexLayer();
+                                    ss->bindImageInput(in.name, D->source->textureId(), D->source->width(),
+                                                       D->source->height(), D->id, D->source->isFlippedV());
+                                    kitOn();
+                                }
+                                ImGui::PopID();
+                            }
+                            ImGui::Separator();
                             bool any = false;
                             for (int j = 0; j < m_layerStack.count(); j++) {
                                 auto& sl = m_layerStack[j];
                                 if (!sl || !sl->source || sl.get() == L) continue;
                                 if (sl->managedKey == kDeckKey[0] || sl->managedKey == kDeckKey[1]) continue;
+                                if (sl->managedKey == texKey) continue;   // shown as the current pick
                                 any = true;
                                 std::string item = sl->name + "  (" + sl->source->typeName() + ")";
                                 ImGui::PushID((int)sl->id);
                                 bool isCur = bit != binds.end() && bit->second.sourceLayerId == sl->id;
                                 if (ImGui::Selectable(item.c_str(), isCur)) {
+                                    dropTexLayer();
                                     ss->bindImageInput(in.name, sl->source->textureId(), sl->source->width(),
                                                        sl->source->height(), sl->id, sl->source->isFlippedV());
-                                    if (in.kit && ss->getFloat("kitTexMix", 0.0f) < 0.01f) ss->setFloat("kitTexMix", 1.0f);
+                                    kitOn();
                                 }
                                 ImGui::PopID();
                             }
-                            if (!any) ImGui::TextDisabled("no layers — add WebRTC / NDI / camera in Sources");
+                            if (!any) ImGui::TextDisabled("no other layers (WebRTC / NDI / camera live in Sources)");
                             ImGui::Separator();
                             if (ImGui::Selectable("Image file...")) {
                                 std::string path = openFileDialog("Images\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tga\0All Files\0*.*\0");
-                                if (!path.empty() && ss->bindImageFileInput(in.name, path) && in.kit
-                                    && ss->getFloat("kitTexMix", 0.0f) < 0.01f) ss->setFloat("kitTexMix", 1.0f);
+                                if (!path.empty() && ss->bindImageFileInput(in.name, path)) { dropTexLayer(); kitOn(); }
                             }
                             ImGui::EndCombo();
                         }
@@ -25293,13 +26549,17 @@ void Application::renderShowPanel() {
                             auto enumCombo = [&](const char* id, const char* name, float x, float wd) {
                                 for (auto& e : ss->inputs()) {
                                     if (e.name != name) continue;
-                                    int idx = (int)std::lround(ss->getFloat(name, 0.0f));
-                                    idx = std::clamp(idx, 0, (int)e.longLabels.size() - 1);
+                                    if (e.longLabels.empty()) break;
+                                    // the stored value is longValues[k], not k (Texture Mode lists Inside=10 first)
+                                    int cur = (int)std::lround(ss->getFloat(name, 0.0f)), idx = 0;
+                                    for (int k = 0; k < (int)e.longLabels.size(); k++)
+                                        if ((k < (int)e.longValues.size() ? e.longValues[k] : k) == cur) { idx = k; break; }
                                     ImGui::SetCursorScreenPos(ImVec2(x, ry + (rowH - ImGui::GetFrameHeight()) * 0.5f));
                                     ImGui::SetNextItemWidth(wd);
                                     if (ImGui::BeginCombo(id, e.longLabels[idx].c_str())) {
                                         for (int k = 0; k < (int)e.longLabels.size(); k++)
-                                            if (ImGui::Selectable(e.longLabels[k].c_str(), k == idx)) ss->setFloat(name, (float)k);
+                                            if (ImGui::Selectable(e.longLabels[k].c_str(), k == idx))
+                                                ss->setFloat(name, (float)(k < (int)e.longValues.size() ? e.longValues[k] : k));
                                         ImGui::EndCombo();
                                     }
                                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.label.c_str());
@@ -25310,6 +26570,13 @@ void Application::renderShowPanel() {
                             enumCombo("##texmode", "kitTexMode", base.x + sliderX, half);
                             enumCombo("##texfit",  "kitTexFit",  base.x + sliderX + half + 4.0f, half);
                             ry += rowH;
+                            if ((int)std::lround(ss->getFloat("kitTexMode", 10.0f)) == 10) {
+                                // Inside: which part of the shader the texture drives
+                                ImGui::SetCursorScreenPos(ImVec2(base.x, ry + (rowH - ImGui::GetTextLineHeight()) * 0.5f));
+                                ImGui::TextDisabled("Drives");
+                                enumCombo("##texdrive", "kitTexDrive", base.x + sliderX, fullW);
+                                ry += rowH;
+                            }
                         }
                         ImGui::PopID();
                     }
@@ -25354,7 +26621,7 @@ void Application::renderShowPanel() {
                 if (ImGui::BeginCombo("##blend", blendModeName(m_deckBlendModes[di]))) {
                     for (int i = 0; i < (int)BlendMode::COUNT; i++) {
                         bool sel = (int)m_deckBlendModes[di] == i;
-                        if (ImGui::Selectable(blendModeName((BlendMode)i), sel)) m_deckBlendModes[di] = (BlendMode)i;
+                        if (ImGui::Selectable(blendModeName((BlendMode)i), sel)) { m_deckBlendModes[di] = (BlendMode)i; m_deckMixMode = BlendMode::Normal; }
                     }
                     ImGui::EndCombo();
                 }
@@ -25392,7 +26659,8 @@ void Application::renderShowPanel() {
             auto ccParam = [&](int cc) -> std::pair<std::string, std::string> {
                 if (!bmap) return {};
                 for (const auto& kv : *bmap) {
-                    if (kv.second.signal == AudioSignal::MidiCC && kv.second.midiCC == cc) {
+                    if (kv.second.signal == AudioSignal::MidiCC && kv.second.midiCC == surfCC(cc) &&
+                        kv.second.midiChannel == surfCh(cc)) {
                         for (const auto& p : sparams)
                             if (p.name == kv.first) return {kv.first, p.label};
                         return {kv.first, kv.first};
@@ -25400,16 +26668,17 @@ void Application::renderShowPanel() {
                 }
                 return {};
             };
-            static float  sPrevCC[128];
-            static double sMoveT[128];
+            static float  sPrevCC[3072];
+            static double sMoveT[3072];
             static bool   sFlashInit = false;
             if (!sFlashInit) {
-                for (int i = 0; i < 128; i++) { sPrevCC[i] = -1.0f; sMoveT[i] = -10.0; }
+                for (int i = 0; i < 3072; i++) { sPrevCC[i] = -1.0f; sMoveT[i] = -10.0; }
                 sFlashInit = true;
             }
             double nowT = ImGui::GetTime();
             auto ccState = [&](int cc, float& v, float& flash, bool& seen) {
-                v = m_midiManager.getCCValue(-1, cc);
+                if (cc < 0 || cc >= 3072) { v = 0.0f; flash = 0.0f; seen = false; return; }
+                v = m_midiManager.getCCValue(surfCh(cc), surfCC(cc));
                 seen = (v >= 0.0f);
                 if (!seen) v = 0.0f;
                 if (seen && v != sPrevCC[cc]) {
@@ -25422,16 +26691,32 @@ void Application::renderShowPanel() {
             const float kFooterH = 34.0f;   // Re-map · More · XL · MIDI row, with air above it
             // 3 knob rows + a fader row (1.6x) + their labels + caption + footer
             // must fit the card, so the rows shrink before the footer clips.
-            float kKnobRow = std::max(38.0f, std::min(72.0f, (contentH - 2.0f * cardPad - 64.0f - 4 * kLabelH - kFooterH) / 4.6f));
+            const bool a8 = showAlias8();
+            const int knobRows = a8 ? 2 : 3;
+            const int nCols = a8 ? 9 : 8;          // Alias 8: + master fader column
+            const float padRowH = 2.0f * 26.0f + 4.0f + 8.0f;   // the 16 FX pads (2 rows)
+            float kKnobRow = std::max(24.0f, std::min(72.0f, (contentH - 2.0f * cardPad - 64.0f - (knobRows + 1) * kLabelH - kFooterH - padRowH) / (knobRows + 1.6f)));
             float kFaderH  = kKnobRow * 1.6f;
-            float colW = std::min((mainW - 2.0f * cardPad) / 8.0f, 140.0f);
-            float surfW = colW * 8.0f;
+            float colW = std::min((mainW - 2.0f * cardPad) / (float)nCols, 140.0f);
+            float surfW = colW * (float)nCols;
             float x0 = xM + (mainW - surfW) * 0.5f;
             float sy = y + cardPad;
             const int xfCC = deckXfadeCC();
             {
                 char cap[96];
-                snprintf(cap, sizeof(cap), "XL  ->  %s%s", target ? target->name.c_str() : "nothing",
+                static const char* kStepName[] = {"knob", "knob", "fader", "MASTER fader", "button"};
+                if (a8 && m_a8LearnStep == -2)
+                    snprintf(cap, sizeof(cap), "LEARN  -  hands off the Alias 8 for a moment...");
+                else if (a8 && m_a8LearnStep >= 0) {
+                    int st = m_a8LearnStep;
+                    int kind = st < 8 ? 0 : st < 16 ? 1 : st < 24 ? 2 : st == 24 ? 3 : 4;
+                    int num = st < 8 ? st + 1 : st < 16 ? st - 7 : st < 24 ? st - 15 : st == 24 ? 0 : st - 24;
+                    const char* where = st < 8 ? " (top row)" : st < 16 ? " (bottom row)" : "";
+                    if (kind == 3) snprintf(cap, sizeof(cap), "LEARN  -  move the MASTER fader");
+                    else snprintf(cap, sizeof(cap), "LEARN  -  %s %d%s   (%d / 41)", kind == 4 ? "press button" : kind == 2 ? "move fader" : "turn knob", num, where, st + 1);
+                    (void)kStepName;
+                } else
+                snprintf(cap, sizeof(cap), "%s  ->  %s%s", a8 ? "ALIAS 8" : "XL", target ? target->name.c_str() : "nothing",
                          m_deckTargetPinned ? "  (pinned)" : "  (on air)");
                 ImVec2 ts = ImGui::CalcTextSize(cap);
                 cd->AddText(ImVec2(x0 + (surfW - ts.x) * 0.5f, sy), IM_COL32(120, 128, 142, 170), cap);
@@ -25471,7 +26756,7 @@ void Application::renderShowPanel() {
                 if (hov) cd->AddLine(ImVec2(lmin.x, lmin.y + ts.y + 1), ImVec2(lmin.x + ts.x, lmin.y + ts.y + 1), IM_COL32(214, 220, 230, 180), 1.0f);
             };
             const int* rows[3] = {lcxlBank(1), lcxlBank(2), lcxlBank(3)};
-            for (int r = 0; r < 3; r++) {
+            for (int r = 0; r < knobRows; r++) {
                 for (int c = 0; c < 8; c++) {
                     int cc = rows[r][c];
                     float v, flash; bool seen;
@@ -25489,13 +26774,17 @@ void Application::renderShowPanel() {
                     float ang = 2.356f + 4.712f * v;
                     cd->AddCircleFilled(ImVec2(cx + cosf(ang) * rad * 0.66f, cyy + sinf(ang) * rad * 0.66f), 2.5f, IM_COL32(255, 255, 255, seen ? 200 : 60));
                     if (flash > 0.0f) cd->AddCircle(ImVec2(cx, cyy), rad + 5.0f, IM_COL32(245, 246, 248, (int)(180 * flash)), 0, 2.0f);
+                    if (a8 && m_a8LearnStep == r * 8 + c) {
+                        float pu = 0.5f + 0.5f * sinf((float)nowT * 8.0f);
+                        cd->AddCircle(ImVec2(cx, cyy), rad + 8.0f, IM_COL32(120, 170, 255, 120 + (int)(135 * pu)), 0, 3.0f);
+                    }
                     drawLabel(cx, sy + kKnobRow - 2.0f, cc, seen);
                 }
                 sy += kKnobRow + kLabelH;
             }
             sy += 6.0f;
-            for (int c = 0; c < 8; c++) {
-                int cc = lcxlBank(0)[c];
+            for (int c = 0; c < nCols; c++) {
+                int cc = c < 8 ? lcxlBank(0)[c] : kA8Master;
                 float v, flash; bool seen;
                 ccState(cc, v, flash, seen);
                 if (cc == xfCC && !seen) v = m_deckBlend;
@@ -25508,13 +26797,104 @@ void Application::renderShowPanel() {
                     ? IM_COL32(90 + (int)(165 * (1 - flash)), 160 + (int)(95 * (1 - flash)), 255, 255)
                     : IM_COL32(235, 238, 244, (seen || cc == xfCC) ? 255 : 90);
                 cd->AddRectFilled(ImVec2(cx - 13, fy - 5), ImVec2(cx + 13, fy + 5), capCol, 2.0f);
+                if (a8 && m_a8LearnStep == 16 + c) {
+                    float pu = 0.5f + 0.5f * sinf((float)nowT * 8.0f);
+                    cd->AddRect(ImVec2(cx - 20, top - 6), ImVec2(cx + 20, bot + 6), IM_COL32(120, 170, 255, 120 + (int)(135 * pu)), 6.0f, 0, 3.0f);
+                }
                 drawLabel(cx, bot + 6.0f, cc, seen);
             }
             sy += kFaderH + kLabelH + 12.0f;
             {
+                // the surface's two button rows: 1-8 on top, 9-16 below —
+                // the screen FX (1-8 blend the decks, 9-16 warp them).
+                // Lit = FX on (brightness = its level), blue flash = the
+                // hardware press. Click = tap; hold the button = momentary.
+                const float padH = 26.0f, padGap = 4.0f;
+                const float padW = colW - padGap;
+                for (int r = 0; r < 2; r++) {
+                    for (int c = 0; c < 8; c++) {
+                        int slot = r * 8 + c;
+                        int code = a8 ? (r ? kA8BtnRow2 : kA8BtnRow1)[c]
+                                      : (r ? (lcxlMk3() ? kMk3BtnRow2 : kLCXLBtnCtrl)
+                                           : (lcxlMk3() ? kMk3BtnRow1 : kLCXLBtnFocus))[c];
+                        float fl = 0.0f;
+                        if ((code >= 0 && code < 128) || code >= 5000) {
+                            int n = code < 128 ? code : (code - 5000) % 128;
+                            fl = (float)std::max(0.0, 1.0 - (nowT - m_showNoteT[n]) / 0.5);
+                            if (m_showNoteHeld[n]) fl = 1.0f;
+                        } else if (code >= 128) {
+                            float v = code < 256 ? m_midiManager.getCCValue(-1, code - 128)
+                                                 : m_midiManager.getCCValue(surfCh(code), surfCC(code));
+                            fl = v >= 0.5f ? 1.0f : 0.0f;
+                        }
+                        fl = 0.0f;   // XL 3 buttons are CCs: flash = the FX button held
+                        if (m_showFxHeld[slot]) fl = 0.6f + 0.4f * std::min(1.0f, (m_showFxGain[slot] - 1.0f) * 0.5f);
+                        const bool has = true;
+                        const float lv = std::min(1.0f, m_showFxLv[slot] * (0.55f + 0.15f * m_showFxGain[slot]));
+                        const bool lit = m_showFxOn[slot] || lv > 0.5f;
+                        ImVec2 a(x0 + colW * c + padGap * 0.5f, sy + r * (padH + padGap));
+                        ImVec2 b(a.x + padW, a.y + padH);
+                        cd->AddRectFilled(a, b, IM_COL32(255, 255, 255, 16), 4.0f);
+                        if (lv > 0.0f) cd->AddRectFilled(a, b, IM_COL32(245, 246, 248, (int)(215 * lv)), 4.0f);
+                        {
+                            ImGui::SetCursorScreenPos(a);
+                            ImGui::PushID(9100 + slot);
+                            ImGui::InvisibleButton("##fxpad", ImVec2(padW, padH));
+                            if (ImGui::IsItemActivated()) showFxPress(slot);
+                            if (ImGui::IsItemDeactivated()) showFxRelease(slot);
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("FX %d  %s\nPress = hit, hold = keep it (builds up), let go = off%s", slot + 1,
+                                                  kShowFxName[slot], slot < 8 ? "\nPlays the two decks off each other" : "\nWarps / signal distortion");
+                            ImGui::PopID();
+                        }
+                        if (fl > 0.0f) cd->AddRectFilled(a, b, IM_COL32(120, 170, 255, (int)(200 * fl)), 4.0f);
+                        cd->AddRect(a, b, IM_COL32(255, 255, 255, has ? 50 : 22), 4.0f);
+                        if (m_a8LearnStep == 25 + slot) {
+                            float pu = 0.5f + 0.5f * sinf((float)nowT * 8.0f);
+                            cd->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), IM_COL32(120, 170, 255, 120 + (int)(135 * pu)), 6.0f, 0, 3.0f);
+                        }
+                        char lb[48];
+                        if (m_showFxOn[slot] && m_showFxGain[slot] > 1.05f)
+                            snprintf(lb, sizeof(lb), "%d  %s x%.1f", slot + 1, kShowFxName[slot], m_showFxGain[slot]);
+                        else
+                            snprintf(lb, sizeof(lb), "%d  %s", slot + 1, kShowFxName[slot]);
+                        // the name always shows: shrink the text to fit the
+                        // pad (number dims to a small prefix), never drop it
+                        ImFont* fnt = ImGui::GetFont();
+                        const float base = ImGui::GetFontSize();
+                        const float room = padW - 10.0f;
+                        char num[8]; snprintf(num, sizeof(num), "%d ", slot + 1);
+                        const char* nm = lb;
+                        while (*nm && *nm != ' ') nm++;
+                        while (*nm == ' ') nm++;
+                        float fs = base;
+                        float wNum = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, num).x;
+                        float wNm  = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, nm).x;
+                        if (wNum + wNm > room) fs = std::max(base * 0.6f, base * room / (wNum + wNm));
+                        wNum = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, num).x;
+                        wNm  = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, nm).x;
+                        bool showNum = wNum + wNm <= room + 0.5f;
+                        float tw = (showNum ? wNum : 0.0f) + wNm;
+                        float tx = a.x + (padW - tw) * 0.5f, ty = a.y + (padH - fs) * 0.5f;
+                        ImU32 txt = lit ? IM_COL32(12, 14, 20, 255) : IM_COL32(222, 226, 234, 230);
+                        ImU32 dim = lit ? IM_COL32(12, 14, 20, 150) : IM_COL32(200, 206, 216, 110);
+                        ImGui::PushClipRect(a, b, true);
+                        if (showNum) cd->AddText(fnt, fs, ImVec2(tx, ty), dim, num);
+                        cd->AddText(fnt, fs, ImVec2(tx + (showNum ? wNum : 0.0f), ty), txt, nm);
+                        ImGui::PopClipRect();
+                    }
+                }
+                sy += padRowH;
+            }
+            {
                 // one row, one baseline, centred under the surface (the
                 // "XL -> ..." caption above is centred the same way)
-                const char* xlLbl = lcxlMk3() ? "XL 3" : "XL Classic";
+                char xlLblBuf[48];
+                if (m_fxResetLearn) snprintf(xlLblBuf, sizeof(xlLblBuf), "RESET FX: press a button...");
+                else if (m_fxResetCode >= 0)
+                    snprintf(xlLblBuf, sizeof(xlLblBuf), "RESET FX (%s %d)", m_fxResetCode < 128 ? "CC" : "note", m_fxResetCode % 128);
+                else snprintf(xlLblBuf, sizeof(xlLblBuf), "RESET FX");
+                const char* xlLbl = xlLblBuf;
                 char midiLbl[96];
                 const bool midiOn = !m_midiUserDisconnected;
                 if (midiOn) snprintf(midiLbl, sizeof(midiLbl), "MIDI ON: %s", m_midiManager.currentDeviceLabel().c_str());
@@ -25524,7 +26904,11 @@ void Application::renderShowPanel() {
                 float wMore  = ImGui::CalcTextSize("More").x + pad;
                 float wXl    = ImGui::CalcTextSize(xlLbl).x + pad;
                 float wMidi  = ImGui::CalcTextSize(midiLbl).x + pad;
-                float total  = wRemap + wMore + wXl + wMidi + 3 * gap;
+                const bool learning = a8 && m_a8LearnStep != -1;
+                float wLearn = a8 ? ImGui::CalcTextSize(learning ? "Skip" : "Learn").x + pad : 0.0f;
+                float wStop  = learning ? ImGui::CalcTextSize("Stop").x + pad : 0.0f;
+                float total  = wRemap + wMore + wXl + wMidi + 3 * gap
+                             + (a8 ? wLearn + gap : 0.0f) + (learning ? wStop + gap : 0.0f);
                 ImGui::SetCursorScreenPos(ImVec2(x0 + (surfW - total) * 0.5f, sy));
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 4.0f));
@@ -25532,19 +26916,49 @@ void Application::renderShowPanel() {
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kGhostBtnHov);
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, kGhostBtnHov);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.58f, 0.64f, 1));
+                if (a8) {
+                    if (ImGui::Button(learning ? "Skip" : "Learn", ImVec2(wLearn, 0))) {
+                        if (!learning) a8LearnStart();
+                        else if (m_a8LearnStep >= 0) a8LearnAdvance(-999);
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(learning ? "skip this control (keeps its old number)"
+                                                   : "teach Easel your Alias 8: touch each control when it lights up");
+                    ImGui::SameLine(0, gap);
+                    if (learning) {
+                        if (ImGui::Button("Stop", ImVec2(wStop, 0))) {
+                            // keep what was learned so far
+                            nlohmann::json arr = nlohmann::json::array();
+                            for (int i = 0; i < kA8Steps; i++) arr.push_back(a8Slot(i));
+                            easelPrefsSet("alias8Map", arr);
+                            m_a8LearnStep = -1;
+                            if (target) autoMapShaderToLCXL(target->source.get());
+                        }
+                        ImGui::SameLine(0, gap);
+                    }
+                }
                 if (ImGui::Button("Re-map", ImVec2(wRemap, 0)) && target) { m_showAutoMapArmed = m_midiManager.isOpen(); autoMapShaderToLCXL(target->source.get()); }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("knob rows top to bottom, then the faders. The crossfader's control is skipped.");
                 ImGui::SameLine(0, gap);
                 if (ImGui::Button("More", ImVec2(wMore, 0)) && target) { m_showAutoMapArmed = m_midiManager.isOpen(); m_showMapPage++; autoMapShaderToLCXL(target->source.get()); }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("next page of parameters onto the surface");
                 ImGui::SameLine(0, gap);
-                lcxlBank(0);
-                if (ImGui::Button(xlLbl, ImVec2(wXl, 0))) {
-                    m_showLCXLMk3 = !lcxlMk3();
-                    m_showLCXLDetected = true;          // a hand pick sticks
-                    if (target) autoMapShaderToLCXL(target->source.get());
+                {
+                    // RESET FX: all 16 screen effects off. Right-click = learn
+                    // an XL button for it.
+                    bool anyFx = false;
+                    for (int i = 0; i < 16; i++) anyFx = anyFx || m_showFxOn[i] || m_showFxLv[i] > 0.0f;
+                    if (anyFx) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.47f, 0.67f, 1.0f, 0.85f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.06f, 0.08f, 1.0f));
+                    }
+                    if (ImGui::Button(xlLbl, ImVec2(wXl, 0))) showFxReset();
+                    if (anyFx) ImGui::PopStyleColor(2);
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) m_fxResetLearn = !m_fxResetLearn;
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", m_fxResetLearn ? "press an XL button now to make it RESET FX (right-click to cancel)"
+                                              : "cut every screen effect at once\nright-click, then press an XL button to put RESET on it");
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("which Launch Control XL this is (normally picked automatically\nfrom the knobs you turn) - click to switch");
                 ImGui::SameLine(0, gap);
                 // MIDI on/off: one click, remembered across launches
                 ImGui::PushStyleColor(ImGuiCol_Button, midiOn ? ImVec4(0.961f, 0.965f, 0.973f, 0.85f) : ImVec4(1, 1, 1, 0.04f));
@@ -25781,7 +27195,8 @@ void Application::renderShaderGallery() {
 
         // ── header row: title · search · filter pills · dest · close ────
         static char s_search[128] = "";
-        static int  s_filter = 0;            // 0 ALL / 1 VFX / 2 Text / 3 3D
+        constexpr int kNewCount = 60;        // how many shaders the NEW filter shows
+        static int  s_filter = 0;            // 0 ALL / 1 VFX / 2 Text / 3 3D / 4 New York / 5 NEW (recently added)
         // Where a clicked tile goes. >= 0: that zone (ONLY that zone; never
         // "whole house"). -2 / -3: SHOW deck A / B (replace the deck's
         // shader, the knobs follow it). The default follows what you are
@@ -25843,7 +27258,9 @@ void Application::renderShaderGallery() {
             ImGui::PopStyleColor(3);
             ImGui::PopStyleVar();
         };
-        pill("ALL", 0); pill("VFX", 1); pill("Text", 2); pill("3D", 3);
+        pill("ALL", 0); pill("VFX", 1); pill("Text", 2); pill("3D", 3); pill("New York", 4);
+        pill("NEW", 5);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("recently added: the newest %d shaders, newest first", kNewCount);
 
         // ── GROUP: packs (packs.json, read-only) + your lists (shared with
         // the SHOW library, ~/.easel/show_deck_playlists.json) ──
@@ -26316,16 +27733,19 @@ void Application::renderShaderGallery() {
             vis.reserve(shaders.size());
             for (int i = 0; i < (int)shaders.size(); i++) {
                 const auto& sh = shaders[i];
-                bool isText = false, is3D = false;
+                bool isText = false, is3D = false, isNY = false;
                 for (const auto& c : sh.categories) {
                     if (c == "Text") isText = true;
                     if (c == "3D")   is3D   = true;
+                    if (c == "Shades of New York" || c == "City" || c == "New York") isNY = true;
                 }
+                if (!isNY && (sh.file.rfind("ny_", 0) == 0 || sh.file.rfind("nyc", 0) == 0)) isNY = true;
                 if (!isText && sh.file.rfind("text_", 0) == 0) isText = true;
-                bool keep = (s_filter == 0) ||
+                bool keep = (s_filter == 0) || (s_filter == 5 && sh.id > 0) ||
                             (s_filter == 1 && !isText && !is3D) ||
                             (s_filter == 2 && isText) ||
-                            (s_filter == 3 && is3D);
+                            (s_filter == 3 && is3D) ||
+                            (s_filter == 4 && isNY);
                 if (keep && !m_galleryGroup.empty()) {
                     if (m_galleryGroup.rfind("pack:", 0) == 0) keep = (sh.group == m_galleryGroup.substr(5));
                     else {
@@ -26341,6 +27761,11 @@ void Application::renderShaderGallery() {
                     if (t.find(needle) == std::string::npos) keep = false;
                 }
                 if (keep) vis.push_back(i);
+            }
+            // NEW: newest first (manifest id), only the most recent few
+            if (s_filter == 5) {
+                std::stable_sort(vis.begin(), vis.end(), [&](int a, int b) { return shaders[a].id > shaders[b].id; });
+                if ((int)vis.size() > kNewCount) vis.resize(kNewCount);
             }
 
             // ── the big grid ────────────────────────────────────────────
